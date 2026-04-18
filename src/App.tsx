@@ -1,0 +1,251 @@
+import { useEffect, useRef, useState } from 'react'
+import { motion, AnimatePresence, useMotionValue, useSpring, useTransform, animate } from 'framer-motion'
+import Navbar from '@/components/layout/Navbar'
+import EarthScene from '@/components/scene/EarthScene'
+import Bubbles from '@/components/ui/Bubbles'
+import WaterTexture from '@/components/ui/WaterTexture'
+import WaterSurface from '@/components/ui/WaterSurface'
+import SectionTimeline from '@/components/ui/SectionTimeline'
+import SectionPage from '@/pages/SectionPage'
+import DashboardPage from '@/pages/DashboardPage'
+
+type Phase = 'scene' | 'transitioning' | 'page'
+
+// ── Geographic target rotations (radians) ────────────────────────────────────
+const REGION_ROTATIONS: Record<string, number> = {
+  about:    2.6,    // Americas
+  services: -1.7,   // Europe / Africa
+  work:     0.4,    // South & Central Asia
+  contact:  -3.0,   // Middle East / Atlantic
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+const nearestTarget = (base: number, current: number): number => {
+  let diff = base - current
+  diff = diff - Math.round(diff / (Math.PI * 2)) * (Math.PI * 2)
+  return current + diff
+}
+
+const normDiff = (d: number) => d - Math.round(d / (Math.PI * 2)) * (Math.PI * 2)
+
+const waitForRotation = (
+  rotRef: React.RefObject<number>,
+  target: number,
+  maxMs = 1400,
+): Promise<void> =>
+  new Promise(resolve => {
+    const deadline = Date.now() + maxMs
+    const tick = () => {
+      const remaining = Math.abs(normDiff(target - (rotRef.current ?? 0)))
+      if (remaining < 0.05 || Date.now() > deadline) resolve()
+      else requestAnimationFrame(tick)
+    }
+    requestAnimationFrame(tick)
+  })
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+export default function App() {
+  // ── Scroll-driven Earth position ──────────────────────────────────────────
+  const scrollProg = useMotionValue(0)
+  const spring     = useSpring(scrollProg, { stiffness: 55, damping: 22, mass: 1 })
+  const earthX     = useTransform(spring, v => -v * window.innerWidth * 0.25)
+
+  // ── Camera zoom + CSS scale ────────────────────────────────────────────────
+  const cameraZ  = useMotionValue(3.8)
+  const zoomVal  = useMotionValue(1)
+
+  // ── Earth fade + bloom — hide pixel blowup during zoom ────────────────────
+  const earthOpacity = useMotionValue(1)
+  const bloomOpacity = useMotionValue(0)
+
+  // Vignette softly darkens as camera dives (reduced ceiling — bloom takes over)
+  const overlayOpacity = useTransform(cameraZ, [3.8, 1.8, 0.8], [0, 0.22, 0.45])
+
+  // ── Earth rotation targeting ───────────────────────────────────────────────
+  const earthRotRef                         = useRef<number>(0)
+  const [earthTargetRot, setEarthTargetRot] = useState<number | null>(null)
+
+  // ── Navigation state ──────────────────────────────────────────────────────
+  const [phase, setPhase]             = useState<Phase>('scene')
+  const [destination, setDestination] = useState('')
+  const phaseRef                      = useRef<Phase>('scene')
+  useEffect(() => { phaseRef.current = phase }, [phase])
+
+  // ── Wheel handler — disabled during transitions ───────────────────────────
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      if (phaseRef.current !== 'scene') return
+      scrollProg.set(Math.min(1, Math.max(0, scrollProg.get() + e.deltaY / 600)))
+    }
+    window.addEventListener('wheel', onWheel, { passive: false })
+    return () => window.removeEventListener('wheel', onWheel)
+  }, [scrollProg])
+
+  // ── Dashboard: double-click globe → zoom in → dashboard ─────────────────
+  const handleDashboard = async () => {
+    if (phaseRef.current !== 'scene') return
+    setDestination('dashboard')
+    setPhase('transitioning')
+
+    animate(scrollProg, 0, { duration: 0.25, ease: [0.25, 0.46, 0.45, 0.94] })
+
+    await Promise.all([
+      animate(zoomVal,  3.8, { duration: 1.70, ease: [0.10, 0, 0.58, 1] }),
+      animate(cameraZ,  0.8, { duration: 1.70, ease: [0.10, 0, 0.58, 1] }),
+      (async () => {
+        await new Promise<void>(r => setTimeout(r, 450))
+        await Promise.all([
+          animate(earthOpacity, 0, { duration: 0.95, ease: [0.4, 0, 1, 1] }),
+          animate(bloomOpacity, 1, { duration: 0.95, ease: [0.4, 0, 1, 1] }),
+        ])
+      })(),
+    ])
+
+    setPhase('page')
+    animate(bloomOpacity, 0, { duration: 0.60, ease: 'easeOut' })
+  }
+
+  // ── Navigate: zoom in + bloom fade → page ────────────────────────────────
+  const handleNavigate = async (dest: string) => {
+    if (phaseRef.current !== 'scene') return
+    setDestination(dest)
+    setPhase('transitioning')
+
+    const target = nearestTarget(REGION_ROTATIONS[dest] ?? 0, earthRotRef.current ?? 0)
+    setEarthTargetRot(target)
+
+    // Fast re-center fires without blocking — zero extra delay on the zoom
+    animate(scrollProg, 0, { duration: 0.25, ease: [0.25, 0.46, 0.45, 0.94] })
+
+    // Zoom + rotation + fade-out / bloom-in all race in parallel.
+    // After 750 ms (midpoint) the Earth fades out while the bloom washes in,
+    // completely hiding any pixel blowup before it can register.
+    await Promise.all([
+      waitForRotation(earthRotRef, target, 1400),
+      animate(zoomVal,  3.8, { duration: 1.70, ease: [0.10, 0, 0.58, 1] }),
+      animate(cameraZ,  0.8, { duration: 1.70, ease: [0.10, 0, 0.58, 1] }),
+      (async () => {
+        await new Promise<void>(r => setTimeout(r, 450))
+        await Promise.all([
+          animate(earthOpacity, 0, { duration: 0.95, ease: [0.4, 0, 1, 1] }),
+          animate(bloomOpacity, 1, { duration: 0.95, ease: [0.4, 0, 1, 1] }),
+        ])
+      })(),
+    ])
+
+    // Earth hidden behind bloom — switch to page, then dissolve bloom to reveal it
+    setPhase('page')
+    animate(bloomOpacity, 0, { duration: 0.60, ease: 'easeOut' })
+  }
+
+  // ── Back: bloom in → zoom out → bloom out → scene ────────────────────────
+  const handleBack = async () => {
+    if (phaseRef.current !== 'page') return
+    setPhase('transitioning')
+
+    // Bloom in quickly to mask SectionPage exit and Earth re-appearing
+    await animate(bloomOpacity, 1, { duration: 0.35, ease: 'easeIn' })
+
+    // Zoom out and restore Earth opacity simultaneously under the bloom
+    await Promise.all([
+      animate(zoomVal,      1,   { duration: 1.10, ease: [0.40, 0, 0.20, 1] }),
+      animate(cameraZ,      3.8, { duration: 1.10, ease: [0.40, 0, 0.20, 1] }),
+      animate(earthOpacity, 1,   { duration: 1.10, ease: 'easeOut' }),
+    ])
+
+    scrollProg.set(0)
+    setEarthTargetRot(null)
+
+    // Dissolve bloom to reveal the restored scene
+    await animate(bloomOpacity, 0, { duration: 0.55, ease: 'easeOut' })
+
+    setPhase('scene')
+    setDestination('')
+  }
+
+  const inScene = phase === 'scene'
+
+  return (
+    <div
+      className="relative w-full h-screen overflow-hidden"
+      style={{
+        background: 'linear-gradient(180deg, #063d58 0%, #085e7a 18%, #0a7490 32%, #0e8eab 52%, #1aa8c8 72%, #28bcd6 88%, #38c8e0 100%)',
+      }}
+    >
+      <WaterTexture />
+      <Navbar />
+
+      {/* Earth container — always absolute */}
+      <div
+        className="absolute flex items-center justify-center"
+        style={{
+          top: '64px', left: 0, right: 0, bottom: 0,
+          zIndex: inScene ? 6 : 25,
+        }}
+      >
+        <motion.div
+          style={{
+            width:   '700px',
+            height:  '700px',
+            cursor:  inScene ? 'grab' : 'default',
+            x:       earthX,
+            scale:   zoomVal,
+            opacity: earthOpacity,
+          }}
+        >
+          <EarthScene
+            rotRef={earthRotRef}
+            targetRotation={earthTargetRot}
+            cameraZ={cameraZ}
+            controlsEnabled={inScene}
+            onDoubleClick={handleDashboard}
+          />
+        </motion.div>
+      </div>
+
+      <WaterTexture overlay />
+      <WaterSurface />
+
+      <div className="absolute inset-0" style={{ zIndex: 7, pointerEvents: 'none' }}>
+        <Bubbles />
+      </div>
+
+      {/* Timeline — only in scene phase */}
+      {inScene && <SectionTimeline progress={spring} onNavigate={handleNavigate} />}
+
+      {/* Cinematic vignette — softly deepens as camera dives in */}
+      <motion.div
+        style={{
+          position: 'fixed', inset: 0, zIndex: 20,
+          background: 'radial-gradient(ellipse 55% 50% at 50% 54%, rgba(4,60,95,0.22) 0%, rgba(1,8,16,1) 68%)',
+          opacity: overlayOpacity,
+          pointerEvents: 'none',
+        }}
+      />
+
+      {/* Bloom overlay — washes out the pixelated zoom; bridges Earth → page.
+          z:31 sits above everything so it cleanly masks both transitions.     */}
+      <motion.div
+        style={{
+          position: 'fixed', inset: 0, zIndex: 31,
+          background: 'linear-gradient(160deg, #cceeff 0%, #e8f8ff 30%, #ffffff 50%, #e8f8ff 70%, #cceeff 100%)',
+          opacity: bloomOpacity,
+          pointerEvents: 'none',
+        }}
+      />
+
+      {/* Destination page — z:30, revealed as bloom dissolves */}
+      <AnimatePresence>
+        {phase === 'page' && destination === 'dashboard' && (
+          <DashboardPage key="dashboard" onBack={handleBack} />
+        )}
+        {phase === 'page' && destination !== 'dashboard' && (
+          <SectionPage key={destination} section={destination} onBack={handleBack} />
+        )}
+      </AnimatePresence>
+    </div>
+  )
+}

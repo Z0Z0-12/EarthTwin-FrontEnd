@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    /* Aqua / Underwater */
+    --deep:       #010d18;
+    --ocean:      #0077b6;
+    --mid-water:  #00b4d8;
+    --aqua:       #48cae4;
+    --bright-aqua:#00d4ff;
+    --shimmer:    #90e0ef;
+
+    /* Neutrals */
+    --white:      #FFFFFF;
+    --white-muted: rgba(255,255,255,0.55);
+    --border:     rgba(255,255,255,0.1);
+
+    /* Semantic */
+    --bg:         var(--deep);
+    --text:       var(--white);
+    --text-muted: var(--white-muted);
+    --accent:     var(--bright-aqua);
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', 'SF Pro Display', system-ui, sans-serif;
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background: rgba(0, 200, 255, 0.3);
+    color: #ffffff;
+  }
+
+  ::-webkit-scrollbar { width: 5px; }
+  ::-webkit-scrollbar-track { background: var(--navy); }
+  ::-webkit-scrollbar-thumb { background: var(--electric); border-radius: 3px; }
+}

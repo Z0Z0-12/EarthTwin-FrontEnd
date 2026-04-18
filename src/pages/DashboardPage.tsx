@@ -1,0 +1,1598 @@
+import { useEffect, useRef, useState, useCallback } from 'react'
+import { motion, AnimatePresence } from 'framer-motion'
+import * as Cesium from 'cesium'
+import 'cesium/Build/Cesium/Widgets/widgets.css'
+import {
+  getWorld, getZone, applyAction, resetWorld,
+  explainZone, suggestImprovements, generateSimulationReport,
+  getAuthMe, getMyProjects, saveMyProject,
+  ACTION_TYPES,
+  type WorldState, type ZoneDetailResponse,
+  type ApplyActionResponse, type RiskLevel,
+  type GeometryPoint, type GeometryResolveResponse,
+  type AIExplainResponse, type SuggestImprovementsResponse,
+  type SimulationReportResponse, type MyProject, type AuthUser,
+} from '@/api/earthTwin'
+
+// ── Config ───────────────────────────────────────────────────────────────────
+
+const CESIUM_ION_TOKEN = import.meta.env.VITE_CESIUM_ION_TOKEN as string | undefined
+
+const HIDE_CHROME = `
+  .cesium-widget-credits,
+  .cesium-viewer-toolbar,
+  .cesium-viewer-bottom { display: none !important; }
+  .et-scroll::-webkit-scrollbar { width: 3px; }
+  .et-scroll::-webkit-scrollbar-track { background: transparent; }
+  .et-scroll::-webkit-scrollbar-thumb { background: rgba(144,224,239,0.22); border-radius: 2px; }
+  .et-scroll::-webkit-scrollbar-thumb:hover { background: rgba(144,224,239,0.44); }
+`
+
+// Geographic centroids (lon, lat) — backend zone IDs first, then conceptual fallbacks
+const ZONE_GEO: Record<string, [number, number]> = {
+  // Illinois Calumet Corridor (real backend zones)
+  zone_calumet_industrial_strip:    [-87.541,  41.656],
+  zone_arterial_infill_corridor:    [-87.629,  41.697],
+  zone_river_buffer_redevelopment:  [-87.583,  41.680],
+  zone_calumet_habitat_reserve:     [-87.535,  41.643],
+  // Planning area IDs (same locations)
+  calumet_industrial_strip:         [-87.541,  41.656],
+  arterial_infill_corridor:         [-87.629,  41.697],
+  river_buffer_redevelopment:       [-87.583,  41.680],
+  calumet_habitat_reserve:          [-87.535,  41.643],
+  // Conceptual world zones
+  amazon_basin:        [-62.0,  -3.5],
+  sahara_north_africa: [ 17.0,  23.0],
+  arctic_circle:       [  0.0,  82.0],
+  great_barrier_reef:  [146.5, -17.0],
+  siberian_tundra:     [ 98.0,  65.0],
+  central_europe:      [ 15.0,  50.0],
+  south_asia_plains:   [ 80.0,  25.0],
+  pacific_ocean_zone:  [-150.0,  0.0],
+}
+
+// Illinois Calumet site centre — where the camera starts for planning view
+const ILLINOIS_CENTER: [number, number] = [-87.57, 41.67]
+
+const RISK_COLOR: Record<RiskLevel, Cesium.Color> = {
+  low:      Cesium.Color.fromCssColorString('#34d399'),
+  medium:   Cesium.Color.fromCssColorString('#fbbf24'),
+  high:     Cesium.Color.fromCssColorString('#f87171'),
+  critical: Cesium.Color.fromCssColorString('#e879f9'),
+}
+
+const RISK_LABEL: Record<RiskLevel, string> = {
+  low: 'Low', medium: 'Moderate', high: 'High', critical: 'Critical',
+}
+
+
+
+// ── Draw phase ────────────────────────────────────────────────────────────────
+type DrawPhase = 'idle' | 'placing'
+
+// ── Construction types ────────────────────────────────────────────────────────
+interface BuildParam {
+  key: string; label: string; unit: string
+  min: number; max: number; step: number; defaultVal: number
+}
+interface ConstructionType {
+  id: string; name: string; symbol: string
+  map_tool: 'line' | 'polygon'
+  params: BuildParam[]
+}
+interface BuildResult {
+  construction_type: string; params: Record<string, number>
+  delta_temperature: number; delta_co2: number; delta_biodiversity: number
+  delta_sustainability: number; new_risk_level: RiskLevel
+  land_cleared_sqkm: number; narrative: string
+}
+
+const CONSTRUCTION_TYPES: ConstructionType[] = [
+  { id: 'road',       name: 'Road',       symbol: '—', map_tool: 'line',
+    params: [
+      { key: 'length_km', label: 'Length', unit: 'km', min: 1,   max: 500,   step: 5,   defaultVal: 50 },
+      { key: 'lanes',     label: 'Lanes',  unit: '',   min: 2,   max: 8,     step: 2,   defaultVal: 2  },
+    ] },
+  { id: 'highway',    name: 'Highway',    symbol: '═', map_tool: 'line',
+    params: [
+      { key: 'length_km', label: 'Length', unit: 'km', min: 10,  max: 2000,  step: 10,  defaultVal: 200 },
+      { key: 'lanes',     label: 'Lanes',  unit: '',   min: 4,   max: 12,    step: 2,   defaultVal: 6   },
+    ] },
+  { id: 'bridge',     name: 'Bridge',     symbol: '⌒', map_tool: 'line',
+    params: [
+      { key: 'length_m',  label: 'Length', unit: 'm',  min: 50,  max: 10000, step: 50,  defaultVal: 500 },
+      { key: 'height_m',  label: 'Height', unit: 'm',  min: 10,  max: 300,   step: 5,   defaultVal: 50  },
+    ] },
+  { id: 'building',   name: 'Building',   symbol: '▪', map_tool: 'polygon',
+    params: [
+      { key: 'floors',   label: 'Floors',     unit: '',    min: 1,   max: 200,   step: 1,   defaultVal: 20   },
+      { key: 'area_sqm', label: 'Floor Area', unit: 'sqm', min: 100, max: 50000, step: 100, defaultVal: 2000 },
+    ] },
+  { id: 'dam',        name: 'Dam',        symbol: '▬', map_tool: 'polygon',
+    params: [
+      { key: 'height_m',  label: 'Height', unit: 'm',  min: 10,  max: 300,   step: 5,   defaultVal: 80  },
+      { key: 'length_m',  label: 'Width',  unit: 'm',  min: 50,  max: 10000, step: 50,  defaultVal: 500 },
+    ] },
+  { id: 'airport',    name: 'Airport',    symbol: '+', map_tool: 'polygon',
+    params: [
+      { key: 'area_sqkm', label: 'Area',    unit: 'sqkm', min: 1, max: 50, step: 1, defaultVal: 8 },
+      { key: 'runways',   label: 'Runways', unit: '',     min: 1, max: 6,  step: 1, defaultVal: 2 },
+    ] },
+  { id: 'solar_farm', name: 'Solar Farm', symbol: '◇', map_tool: 'polygon',
+    params: [
+      { key: 'area_sqkm',   label: 'Area',     unit: 'sqkm', min: 1,  max: 100,  step: 1,  defaultVal: 10  },
+      { key: 'capacity_mw', label: 'Capacity', unit: 'MW',   min: 10, max: 2000, step: 10, defaultVal: 200 },
+    ] },
+  { id: 'industrial', name: 'Industrial', symbol: '▲', map_tool: 'polygon',
+    params: [
+      { key: 'area_sqkm', label: 'Area',      unit: 'sqkm', min: 0.5, max: 50, step: 0.5, defaultVal: 5  },
+      { key: 'factories', label: 'Factories', unit: '',     min: 1,   max: 100, step: 1,   defaultVal: 10 },
+    ] },
+]
+
+function computeMockBuildResult(typeId: string, params: Record<string, number>, duration: number): BuildResult {
+  const df = Math.log10(duration + 1) / Math.log10(51)
+  const impacts: Record<string, { dTemp: number; dCo2: number; dBio: number; dSus: number; land: number }> = {
+    road:       { dTemp: 0.15, dCo2:  8,  dBio: -6,  dSus: -5,  land: (params.length_km ?? 50)  * 0.012 },
+    highway:    { dTemp: 0.30, dCo2: 22,  dBio: -14, dSus: -12, land: (params.length_km ?? 200) * 0.055 },
+    bridge:     { dTemp: 0.05, dCo2:  3,  dBio: -3,  dSus: -2,  land: 0.2 },
+    building:   { dTemp: 0.10, dCo2: 12,  dBio: -4,  dSus: -4,  land: (params.area_sqm ?? 2000) / 1_000_000 },
+    dam:        { dTemp: 0.20, dCo2: -5,  dBio: -22, dSus: -18, land: (params.height_m ?? 80) * (params.length_m ?? 500) / 10000 },
+    airport:    { dTemp: 0.40, dCo2: 35,  dBio: -18, dSus: -16, land: params.area_sqkm ?? 8 },
+    solar_farm: { dTemp: -0.05, dCo2: -28, dBio: -2, dSus: 14,  land: params.area_sqkm ?? 10 },
+    industrial: { dTemp: 0.55, dCo2: 48,  dBio: -24, dSus: -22, land: params.area_sqkm ?? 5 },
+  }
+  const narratives: Record<string, string> = {
+    road:       `The ${(params.length_km ?? 50).toFixed(0)} km road fragments habitat corridors and increases edge-effect vulnerability.`,
+    highway:    `This ${(params.length_km ?? 200).toFixed(0)} km highway introduces sustained CO₂ emissions across a major corridor.`,
+    bridge:     `The ${(params.length_m ?? 500).toFixed(0)} m bridge alters aquatic flow patterns downstream.`,
+    building:   `A ${params.floors ?? 20}-floor structure raises the urban heat island index for the zone.`,
+    dam:        `The ${params.height_m ?? 80} m dam floods upstream ecosystems causing irreversible biodiversity loss.`,
+    airport:    `The ${params.area_sqkm ?? 8} sqkm facility clears primary land cover and introduces sustained chemical pollution.`,
+    solar_farm: `A ${params.area_sqkm ?? 10} sqkm solar installation generating ${params.capacity_mw ?? 200} MW offsets significant carbon output.`,
+    industrial: `${params.factories ?? 10} industrial facilities introduce compounding pollution loads over ${duration} years.`,
+  }
+  const imp = impacts[typeId] ?? impacts.road
+  const sus = parseFloat((imp.dSus * (1 + df * 0.5)).toFixed(1))
+  return {
+    construction_type: typeId, params,
+    delta_temperature:    parseFloat((imp.dTemp * (1 + df)).toFixed(2)),
+    delta_co2:            parseFloat((imp.dCo2  * (1 + df)).toFixed(1)),
+    delta_biodiversity:   parseFloat((imp.dBio  * (1 + df)).toFixed(1)),
+    delta_sustainability: sus,
+    new_risk_level: sus < -15 ? 'critical' : sus < -8 ? 'high' : sus < -3 ? 'medium' : 'low',
+    land_cleared_sqkm: parseFloat(imp.land.toFixed(2)),
+    narrative: narratives[typeId] ?? 'Infrastructure impact assessed.',
+  }
+}
+
+// Auto-fill build params from drawn geometry
+function autoFillForBuild(params: BuildParam[], resolve: GeometryResolveResponse): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const p of params) {
+    let val: number | null = null
+    if (p.key === 'length_km'  && resolve.derived_length_m   != null) val = resolve.derived_length_m / 1000
+    if (p.key === 'length_m'   && resolve.derived_length_m   != null) val = resolve.derived_length_m
+    if (p.key === 'area_sqkm'  && resolve.derived_area_sq_m  != null) val = resolve.derived_area_sq_m / 1_000_000
+    if (p.key === 'area_sqm'   && resolve.derived_area_sq_m  != null) val = resolve.derived_area_sq_m
+    if (val != null) {
+      val = parseFloat(val.toFixed(2))
+      if (val >= p.min && val <= p.max) out[p.key] = val
+    }
+  }
+  return out
+}
+
+// ── Cesium-based geometry helpers (pure frontend, no backend call) ─────────────
+
+function computeLineLengthM(points: GeometryPoint[]): number {
+  if (points.length < 2) return 0
+  let total = 0
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = Cesium.Cartographic.fromDegrees(points[i].longitude, points[i].latitude)
+    const b = Cesium.Cartographic.fromDegrees(points[i + 1].longitude, points[i + 1].latitude)
+    total += new Cesium.EllipsoidGeodesic(a, b).surfaceDistance
+  }
+  return total
+}
+
+function computePolygonAreaSqM(points: GeometryPoint[]): number {
+  if (points.length < 3) return 0
+  // Spherical excess formula (accurate for any polygon on WGS-84)
+  const R = 6_371_000
+  let area = 0
+  const n = points.length
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n
+    const lat1 = Cesium.Math.toRadians(points[i].latitude)
+    const lat2 = Cesium.Math.toRadians(points[j].latitude)
+    const dLon = Cesium.Math.toRadians(points[j].longitude - points[i].longitude)
+    area += dLon * (2 + Math.sin(lat1) + Math.sin(lat2))
+  }
+  return Math.abs(area * R * R / 2)
+}
+
+function computeLocalGeometry(points: GeometryPoint[], tool: 'line' | 'polygon'): GeometryResolveResponse | null {
+  if (tool === 'line' && points.length >= 2) {
+    const m = computeLineLengthM(points)
+    return {
+      derived_length_m: parseFloat(m.toFixed(1)),
+      summary: `${(m / 1000).toFixed(2)} km route · ${points.length} waypoints`,
+    }
+  }
+  if (tool === 'polygon' && points.length >= 3) {
+    const sqM   = computePolygonAreaSqM(points)
+    const acres = sqM / 4_046.86
+    return {
+      derived_area_sq_m:       parseFloat(sqM.toFixed(1)),
+      derived_footprint_acres: parseFloat(acres.toFixed(2)),
+      summary: `${acres.toFixed(1)} acres · ${points.length} vertices`,
+    }
+  }
+  return null
+}
+
+
+// ── Zone overlay helpers ──────────────────────────────────────────────────────
+
+function overlayColorFromDeltas(deltaSus: number, deltaBio: number, deltaTemp: number): { color: Cesium.Color; alpha: number } {
+  if (deltaSus >= 6)  return { color: Cesium.Color.fromCssColorString('#22c55e'), alpha: 0.32 }
+  if (deltaSus > 0)   return { color: Cesium.Color.fromCssColorString('#86efac'), alpha: 0.22 }
+  if (deltaTemp > 0.8) return { color: Cesium.Color.fromCssColorString('#f97316'), alpha: 0.30 }
+  if (deltaBio < -4)  return { color: Cesium.Color.fromCssColorString('#92400e'), alpha: 0.28 }
+  return { color: Cesium.Color.fromCssColorString('#ef4444'), alpha: 0.24 }
+}
+
+// ── Reusable sub-components ───────────────────────────────────────────────────
+
+function StatBar({ label, value, max = 100, color = '#38c8e0', invert = false }: {
+  label: string; value: number; max?: number; color?: string; invert?: boolean
+}) {
+  const pct = Math.round((invert ? (max - value) : value) / max * 100)
+  return (
+    <div style={{ marginBottom: '10px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+        <span style={{ fontSize: '0.65rem', color: 'rgba(144,224,239,0.65)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{label}</span>
+        <span style={{ fontSize: '0.65rem', color: 'rgba(255,255,255,0.75)', fontWeight: 600 }}>{value.toFixed(1)}</span>
+      </div>
+      <div style={{ height: '3px', borderRadius: '2px', background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+        <motion.div
+          initial={{ width: 0 }} animate={{ width: `${pct}%` }}
+          transition={{ duration: 0.8, ease: [0.25, 0.46, 0.45, 0.94] }}
+          style={{ height: '100%', borderRadius: '2px', background: color }}
+        />
+      </div>
+    </div>
+  )
+}
+
+function GlassPanel({ style, className, children }: { style?: React.CSSProperties; className?: string; children: React.ReactNode }) {
+  return (
+    <div className={className} style={{
+      background: 'rgba(4, 28, 45, 0.72)', backdropFilter: 'blur(20px)', WebkitBackdropFilter: 'blur(20px)',
+      border: '1px solid rgba(144,224,239,0.12)', borderRadius: '14px', ...style,
+    }}>{children}</div>
+  )
+}
+
+function RiskBadge({ level }: { level: string }) {
+  const rl = level as RiskLevel
+  const colors: Record<string, string> = { low: 'rgba(52,211,153,0.18)', medium: 'rgba(251,191,36,0.18)', high: 'rgba(248,113,113,0.18)', critical: 'rgba(232,121,249,0.18)' }
+  const text:   Record<string, string> = { low: '#34d399', medium: '#fbbf24', high: '#f87171', critical: '#e879f9' }
+  return (
+    <span style={{
+      display: 'inline-block', padding: '2px 10px', borderRadius: '999px',
+      background: colors[rl] ?? colors.medium, color: text[rl] ?? text.medium,
+      fontSize: '0.60rem', fontWeight: 700, letterSpacing: '0.10em', textTransform: 'uppercase',
+    }}>
+      {RISK_LABEL[rl] ?? level}
+    </span>
+  )
+}
+
+
+// ── Main component ────────────────────────────────────────────────────────────
+
+export default function DashboardPage({ onBack }: { onBack: () => void }) {
+  const containerRef = useRef<HTMLDivElement>(null)
+  const viewerRef    = useRef<Cesium.Viewer | null>(null)
+  const entityMapRef = useRef<Record<string, Cesium.Entity>>({})
+  const overlayRef   = useRef<Cesium.Entity[]>([])
+  const infraRef     = useRef<Cesium.Entity[]>([])
+
+  // ── Draw-on-map refs (stable across renders, no stale closure in Cesium callbacks) ──
+  const drawModeRef       = useRef(false)
+  const drawPointsRef     = useRef<GeometryPoint[]>([])
+  const drawEntitiesRef   = useRef<Cesium.Entity[]>([])
+  const drawLineRef       = useRef<Cesium.Entity | null>(null)
+  const drawPolygonRef    = useRef<Cesium.Entity | null>(null)
+  const drawToolRef       = useRef<'line' | 'polygon'>('line')
+
+  // ── Core state ─────────────────────────────────────────────────────────────
+  const [world,        setWorld]        = useState<WorldState | null>(null)
+  const [selectedZone, setSelectedZone] = useState<ZoneDetailResponse | null>(null)
+  const [selectedAct,  setSelectedAct]  = useState(ACTION_TYPES[0].id)
+  const [intensity,    setIntensity]    = useState(5)    // displayed as 1–10, sent as /10
+  const [duration,     setDuration]     = useState(10)   // years, max 25
+  const [applying,     setApplying]     = useState(false)
+  const [applyResult,  setApplyResult]  = useState<ApplyActionResponse | null>(null)
+  const [loading,      setLoading]      = useState(true)
+  const [error,        setError]        = useState<string | null>(null)
+  const [resetting,    setResetting]    = useState(false)
+  const [activeTab,    setActiveTab]    = useState<'metrics' | 'actions' | 'build' | 'result' | 'ai'>('metrics')
+
+  // ── Auth state ────────────────────────────────────────────────────────────
+  const [authToken,      setAuthToken]      = useState<string | null>(() => localStorage.getItem('et_token'))
+  const [authUser,       setAuthUser]       = useState<AuthUser | null>(null)
+  const [showSignIn,     setShowSignIn]     = useState(false)
+  const [tokenInput,     setTokenInput]     = useState('')
+  const [authLoading,    setAuthLoading]    = useState(false)
+  const [authError,      setAuthError]      = useState<string | null>(null)
+
+  // ── My Projects state ─────────────────────────────────────────────────────
+  const [showProjects,   setShowProjects]   = useState(false)
+  const [myProjects,     setMyProjects]     = useState<MyProject[]>([])
+  const [projectsLoading,setProjectsLoading]= useState(false)
+  const [savingProject,  setSavingProject]  = useState(false)
+  const [savedSuccess,   setSavedSuccess]   = useState(false)
+
+  // ── AI state ──────────────────────────────────────────────────────────────
+  const [aiQuestion,     setAiQuestion]     = useState('')
+  const [aiExplanation,  setAiExplanation]  = useState<AIExplainResponse | null>(null)
+  const [aiSuggestions,  setAiSuggestions]  = useState<SuggestImprovementsResponse | null>(null)
+  const [aiReport,       setAiReport]       = useState<SimulationReportResponse | null>(null)
+  const [aiLoading,      setAiLoading]      = useState(false)
+  const [aiError,        setAiError]        = useState<string | null>(null)
+
+  // ── Build / infrastructure state ──────────────────────────────────────────
+  const [activeBuildType, setActiveBuildType] = useState(CONSTRUCTION_TYPES[0].id)
+  const [buildParams,     setBuildParams]     = useState<Record<string, number>>(
+    () => Object.fromEntries(CONSTRUCTION_TYPES[0].params.map(p => [p.key, p.defaultVal]))
+  )
+  const [buildDuration,   setBuildDuration]   = useState(10)
+  const [isBuilding,      setIsBuilding]      = useState(false)
+  const [buildResult,     setBuildResult]     = useState<BuildResult | null>(null)
+
+  // ── Draw-on-map state ──────────────────────────────────────────────────────
+  const [drawPhase,     setDrawPhase]     = useState<DrawPhase>('idle')
+  const [drawPoints,    setDrawPoints]    = useState<GeometryPoint[]>([])
+  const [drawTool,      setDrawTool]      = useState<'line' | 'polygon'>('line')
+  const [resolveResult, setResolveResult] = useState<GeometryResolveResponse | null>(null)
+  // derived — used by cursor style + HUD visibility
+  const drawMode = drawPhase === 'placing'
+
+  // ── Validate stored auth token on mount ───────────────────────────────────
+  useEffect(() => {
+    if (!authToken) return
+    getAuthMe(authToken)
+      .then(u => setAuthUser(u))
+      .catch(() => { setAuthToken(null); setAuthUser(null); localStorage.removeItem('et_token') })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // ── Load world ─────────────────────────────────────────────────────────────
+  const loadWorld = useCallback(async () => {
+    try {
+      setLoading(true); setError(null)
+      const w = await getWorld()
+      setWorld(w)
+    } catch {
+      setError('Could not reach Earth Twin API.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { loadWorld() }, [loadWorld])
+
+  // ── Auto-open right panel on load — select first zone so Build tab is visible ──
+  const autoSelectedRef = useRef(false)
+  useEffect(() => {
+    if (!world || autoSelectedRef.current) return
+    autoSelectedRef.current = true
+    // Silently populate selectedZone without flying the camera
+    if (world.zones.length > 0) {
+      getZone(world.zones[0].zone_id).then(setSelectedZone).catch(() => {})
+    }
+  }, [world])
+
+
+  // ── Cesium setup ────────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!containerRef.current || viewerRef.current) return
+    if (CESIUM_ION_TOKEN) Cesium.Ion.defaultAccessToken = CESIUM_ION_TOKEN
+
+    const viewer = new Cesium.Viewer(containerRef.current, {
+      baseLayer: false, baseLayerPicker: false, geocoder: false, homeButton: false,
+      sceneModePicker: false, navigationHelpButton: false, animation: false,
+      timeline: false, fullscreenButton: false, infoBox: false, selectionIndicator: false,
+      creditContainer: Object.assign(document.createElement('div'), {}),
+    })
+
+    if (CESIUM_ION_TOKEN) {
+      viewer.imageryLayers.add(Cesium.ImageryLayer.fromProviderAsync(Cesium.IonImageryProvider.fromAssetId(2), {}))
+      Cesium.createWorldTerrainAsync({ requestWaterMask: true, requestVertexNormals: true })
+        .then(t => { if (!viewer.isDestroyed()) viewer.terrainProvider = t })
+      Cesium.Cesium3DTileset.fromIonAssetId(96188).then(b => {
+        if (viewer.isDestroyed()) return
+        b.style = new Cesium.Cesium3DTileStyle({ color: "color('#a8d8f0', 0.72)" })
+        viewer.scene.primitives.add(b)
+      })
+    } else {
+      viewer.imageryLayers.add(Cesium.ImageryLayer.fromProviderAsync(
+        Cesium.ArcGisMapServerImageryProvider.fromUrl('https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer'), {}
+      ))
+    }
+
+    const { scene, camera } = viewer
+    scene.globe.enableLighting = true
+    scene.globe.showGroundAtmosphere = true
+    scene.globe.depthTestAgainstTerrain = false
+    scene.globe.baseColor = Cesium.Color.fromCssColorString('#0d1f2d')
+    scene.backgroundColor = Cesium.Color.BLACK
+    if (scene.skyAtmosphere) scene.skyAtmosphere.show = true
+    if (scene.sun) scene.sun.show = true
+
+    camera.setView({
+      destination: Cesium.Cartesian3.fromDegrees(20.0, 15.0, 19_000_000),
+      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+    })
+
+    viewerRef.current = viewer
+    return () => { if (viewerRef.current && !viewerRef.current.isDestroyed()) { viewerRef.current.destroy(); viewerRef.current = null } }
+  }, [])
+
+  // ── Draw zone markers ──────────────────────────────────────────────────────
+  useEffect(() => {
+    const viewer = viewerRef.current
+    if (!viewer || !world) return
+    Object.values(entityMapRef.current).forEach(e => viewer.entities.remove(e))
+    entityMapRef.current = {}
+
+    world.zones.forEach(zone => {
+      const geo = ZONE_GEO[zone.zone_id]
+      if (!geo) return
+      const [lon, lat] = geo
+      const color = RISK_COLOR[zone.risk_level] ?? RISK_COLOR.medium
+
+      entityMapRef.current[zone.zone_id] = viewer.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(lon, lat, 50_000),
+        label: {
+          text: zone.name, font: '11px Inter, sans-serif',
+          fillColor: Cesium.Color.WHITE.withAlpha(0.85),
+          outlineColor: Cesium.Color.BLACK.withAlpha(0.5), outlineWidth: 2,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+          pixelOffset: new Cesium.Cartesian2(0, -22),
+          translucencyByDistance: new Cesium.NearFarScalar(500_000, 1, 8_000_000, 0),
+        },
+        point: {
+          pixelSize: 14, color: color.withAlpha(0.90),
+          outlineColor: Cesium.Color.WHITE.withAlpha(0.25), outlineWidth: 2,
+          scaleByDistance: new Cesium.NearFarScalar(500_000, 1.4, 10_000_000, 0.7),
+        },
+        ellipse: {
+          semiMajorAxis: 120_000, semiMinorAxis: 120_000,
+          material: color.withAlpha(0.12),
+          outline: true, outlineColor: color.withAlpha(0.40), outlineWidth: 1.5,
+          heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+        },
+      })
+    })
+
+    const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas)
+    handler.setInputAction((click: Cesium.ScreenSpaceEventHandler.PositionedEvent) => {
+
+      // ── Draw mode: capture globe lat/lon ────────────────────────────────
+      if (drawModeRef.current) {
+        const ray = viewer.camera.getPickRay(click.position)
+        if (!ray) return
+        const cartesian = viewer.scene.globe.pick(ray, viewer.scene)
+        if (!cartesian) return
+        const carto = Cesium.Ellipsoid.WGS84.cartesianToCartographic(cartesian)
+        const lat = Cesium.Math.toDegrees(carto.latitude)
+        const lon = Cesium.Math.toDegrees(carto.longitude)
+
+        // Point entity
+        const ptNum = drawPointsRef.current.length + 1
+        const dot = viewer.entities.add({
+          position: Cesium.Cartesian3.fromDegrees(lon, lat, 0),
+          point: {
+            pixelSize: 14,
+            color: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.96),
+            outlineColor: Cesium.Color.WHITE.withAlpha(0.75), outlineWidth: 2,
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+          label: {
+            text: String(ptNum), font: 'bold 11px Inter, sans-serif',
+            fillColor: Cesium.Color.WHITE,
+            outlineColor: Cesium.Color.BLACK.withAlpha(0.55), outlineWidth: 2,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset: new Cesium.Cartesian2(16, 0),
+            heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        })
+        drawEntitiesRef.current.push(dot)
+        drawPointsRef.current = [...drawPointsRef.current, { latitude: lat, longitude: lon }]
+
+        // Remove old line / polygon preview
+        if (drawLineRef.current)    { viewer.entities.remove(drawLineRef.current);    drawLineRef.current    = null }
+        if (drawPolygonRef.current) { viewer.entities.remove(drawPolygonRef.current); drawPolygonRef.current = null }
+
+        const pts = drawPointsRef.current
+        const pos = pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude))
+        const amber = Cesium.Color.fromCssColorString('#fbbf24')
+
+        if (pts.length >= 2) {
+          if (drawToolRef.current === 'line') {
+            drawLineRef.current = viewer.entities.add({ polyline: {
+              positions: pos, width: 3, clampToGround: true,
+              material: new Cesium.PolylineDashMaterialProperty({ color: amber.withAlpha(0.88), dashLength: 22 }),
+            }})
+          } else if (pts.length >= 3) {
+            drawPolygonRef.current = viewer.entities.add({ polygon: {
+              hierarchy: new Cesium.PolygonHierarchy(pos),
+              material: amber.withAlpha(0.16), outline: true,
+              outlineColor: amber.withAlpha(0.88), height: 0,
+            }})
+          } else {
+            drawLineRef.current = viewer.entities.add({ polyline: {
+              positions: pos, width: 2, clampToGround: true,
+              material: new Cesium.PolylineDashMaterialProperty({ color: amber.withAlpha(0.55), dashLength: 16 }),
+            }})
+          }
+        }
+
+        setDrawPoints([...drawPointsRef.current])
+        const geo = computeLocalGeometry(drawPointsRef.current, drawToolRef.current)
+        if (geo) setResolveResult(geo)
+        return
+      }
+
+      // ── Normal: zone entity click ────────────────────────────────────────
+      const picked = viewer.scene.pick(click.position)
+      if (!Cesium.defined(picked) || !picked.id) return
+      const entity = picked.id as Cesium.Entity
+      const zoneId = Object.entries(entityMapRef.current).find(([, e]) => e === entity)?.[0]
+      if (zoneId) handleZoneSelect(zoneId)
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
+
+    return () => handler.destroy()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [world])
+
+  // ── Overlay helpers ────────────────────────────────────────────────────────
+  const clearOverlay = useCallback(() => {
+    const viewer = viewerRef.current; if (!viewer) return
+    overlayRef.current.forEach(e => viewer.entities.remove(e)); overlayRef.current = []
+  }, [])
+
+  const addZoneOverlay = useCallback((zoneId: string, deltaSus: number, deltaBio: number, deltaTemp: number) => {
+    const viewer = viewerRef.current; const geo = ZONE_GEO[zoneId]
+    if (!viewer || !geo) return
+    clearOverlay()
+    const [lon, lat] = geo
+    const size = 1_800_000
+    const { color, alpha } = overlayColorFromDeltas(deltaSus, deltaBio, deltaTemp)
+    const t0 = Date.now()
+    const dur = 1800
+
+    overlayRef.current = [
+      viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(lon, lat), ellipse: { semiMajorAxis: size, semiMinorAxis: size * 0.80,
+        material: new Cesium.ColorMaterialProperty(new Cesium.CallbackProperty(() => { const t = Math.min(1,(Date.now()-t0)/dur); const e=t<.5?2*t*t:-1+(4-2*t)*t; return color.withAlpha(e*alpha) }, false)),
+        heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, zIndex: 1 } }),
+      viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(lon, lat), ellipse: { semiMajorAxis: size*1.45, semiMinorAxis: size*1.20,
+        material: new Cesium.ColorMaterialProperty(new Cesium.CallbackProperty(() => { const t = Math.min(1,(Date.now()-t0)/dur); const e=t<.5?2*t*t:-1+(4-2*t)*t; return color.withAlpha(e*alpha*0.30) }, false)),
+        heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, zIndex: 0 } }),
+    ]
+  }, [clearOverlay])
+
+  const clearInfrastructure = useCallback(() => {
+    const viewer = viewerRef.current; if (!viewer) return
+    infraRef.current.forEach(e => viewer.entities.remove(e)); infraRef.current = []
+  }, [])
+
+  // ── Draw-on-map helpers ────────────────────────────────────────────────────
+
+  // Clear all drawn entities from the globe (shared by cancel / redraw)
+  const clearDrawEntities = useCallback(() => {
+    const viewer = viewerRef.current
+    if (viewer) {
+      drawEntitiesRef.current.forEach(e => viewer.entities.remove(e))
+      if (drawLineRef.current)    { viewer.entities.remove(drawLineRef.current);    drawLineRef.current    = null }
+      if (drawPolygonRef.current) { viewer.entities.remove(drawPolygonRef.current); drawPolygonRef.current = null }
+    }
+    drawEntitiesRef.current = []; drawPointsRef.current = []; setDrawPoints([])
+  }, [])
+
+  // Cancel entirely — wipe geometry, return to idle
+  const cancelDraw = useCallback(() => {
+    clearDrawEntities()
+    drawModeRef.current = false; setDrawPhase('idle'); setResolveResult(null)
+  }, [clearDrawEntities])
+
+  // Lock geometry, auto-fill sliders from drawn shape, return to idle
+  const finishDraw = useCallback(() => {
+    drawModeRef.current = false
+    setDrawPhase('idle')
+    if (resolveResult) {
+      const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+      if (ct) {
+        const updates = autoFillForBuild(ct.params, resolveResult)
+        if (Object.keys(updates).length > 0)
+          setBuildParams(prev => ({ ...prev, ...updates }))
+      }
+    }
+  }, [resolveResult, activeBuildType])
+
+  const undoLastPoint = useCallback(() => {
+    const viewer = viewerRef.current
+    if (!viewer || drawEntitiesRef.current.length === 0) return
+    const last = drawEntitiesRef.current.pop(); if (last) viewer.entities.remove(last)
+    if (drawLineRef.current)    { viewer.entities.remove(drawLineRef.current);    drawLineRef.current    = null }
+    if (drawPolygonRef.current) { viewer.entities.remove(drawPolygonRef.current); drawPolygonRef.current = null }
+    drawPointsRef.current = drawPointsRef.current.slice(0, -1)
+    const pts = drawPointsRef.current
+    const pos = pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude))
+    if (pts.length >= 2) {
+      if (drawToolRef.current === 'line') {
+        drawLineRef.current = viewer.entities.add({ polyline: { positions: pos, width: 3, clampToGround: true,
+          material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.85), dashLength: 20 }) } })
+      } else if (pts.length >= 3) {
+        drawPolygonRef.current = viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(pos),
+          material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.15), outline: true,
+          outlineColor: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.85), height: 0 } })
+      }
+    }
+    setDrawPoints([...drawPointsRef.current])
+    setResolveResult(computeLocalGeometry(drawPointsRef.current, drawToolRef.current))
+  }, [])
+
+  const startDraw = useCallback(() => {
+    const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+    const tool: 'line' | 'polygon' = ct?.map_tool === 'polygon' ? 'polygon' : 'line'
+    drawToolRef.current = tool; setDrawTool(tool)
+    drawModeRef.current = true; setDrawPhase('placing'); setResolveResult(null)
+    const viewer = viewerRef.current
+    if (viewer) {
+      const geo = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+      viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], 400_000),
+        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 }, duration: 2.0,
+      })
+    }
+  }, [activeBuildType, selectedZone])
+
+  // ── Build simulation (always works — uses local mock, no backend required) ──
+  const handleBuild = useCallback(async () => {
+    setIsBuilding(true); setBuildResult(null)
+    await new Promise(r => setTimeout(r, 700))
+    const br = computeMockBuildResult(activeBuildType, buildParams, buildDuration)
+    setBuildResult(br)
+    cancelDraw()
+    // Globe overlay on selected zone (if any)
+    const zoneId = selectedZone?.zone.zone_id
+    if (zoneId && ZONE_GEO[zoneId]) {
+      addZoneOverlay(zoneId, br.delta_sustainability, br.delta_biodiversity, br.delta_temperature)
+    }
+    setIsBuilding(false)
+  }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, addZoneOverlay])
+
+  // ── Zone selection ─────────────────────────────────────────────────────────
+  const handleZoneSelect = useCallback(async (zoneId: string) => {
+    setSelectedZone(null); setApplyResult(null); setActiveTab('metrics')
+    clearOverlay(); clearInfrastructure(); setBuildResult(null)
+    setAiExplanation(null); setAiSuggestions(null); setAiReport(null); setAiQuestion('')
+
+    const geo = ZONE_GEO[zoneId]
+    if (geo && viewerRef.current) {
+      viewerRef.current.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], 7_500_000),
+        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+        duration: 2.2,
+      })
+    }
+
+    try {
+      const detail = await getZone(zoneId)
+      setSelectedZone(detail)
+    } catch {
+      // silently ignore — zone may not exist on backend
+    }
+  }, [clearOverlay, clearInfrastructure])
+
+  // ── Apply environmental action ─────────────────────────────────────────────
+  const handleApply = async () => {
+    if (!selectedZone) return
+    setApplying(true); setApplyResult(null)
+    try {
+      const r = await applyAction(
+        selectedZone.zone.zone_id,
+        selectedAct,
+        intensity / 10,           // convert 1–10 slider to 0–1
+        Math.min(25, duration),   // backend cap is 25 years
+      )
+      setApplyResult(r)
+      setActiveTab('result')
+      const dSus = r.after.sustainability_score - r.before.sustainability_score
+      const dBio = r.delta.biodiversity_score
+      const dTmp = r.delta.temperature
+      addZoneOverlay(selectedZone.zone.zone_id, dSus, dBio, dTmp)
+      // Refresh world zones
+      getWorld().then(setWorld).catch(() => {})
+    } catch {
+      // noop
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  // ── Reset world ────────────────────────────────────────────────────────────
+  const handleReset = async () => {
+    setResetting(true)
+    try {
+      const w = await resetWorld()
+      setWorld(w)
+      setSelectedZone(null); setApplyResult(null); setBuildResult(null)
+      clearOverlay(); clearInfrastructure()
+    } finally {
+      setResetting(false)
+    }
+  }
+
+  // ── Auth handlers ─────────────────────────────────────────────────────────
+  const handleSignIn = async () => {
+    if (!tokenInput.trim()) return
+    setAuthLoading(true); setAuthError(null)
+    try {
+      const user = await getAuthMe(tokenInput.trim())
+      setAuthUser(user)
+      setAuthToken(tokenInput.trim())
+      localStorage.setItem('et_token', tokenInput.trim())
+      setShowSignIn(false); setTokenInput('')
+    } catch {
+      setAuthError('Invalid token — check your Supabase access token and try again.')
+    } finally { setAuthLoading(false) }
+  }
+
+  const handleSignOut = () => {
+    setAuthToken(null); setAuthUser(null)
+    localStorage.removeItem('et_token')
+    setMyProjects([]); setShowProjects(false)
+  }
+
+  // ── My Projects handlers ───────────────────────────────────────────────────
+  const handleOpenProjects = async () => {
+    setShowProjects(true)
+    if (!authToken) return
+    setProjectsLoading(true)
+    try { setMyProjects(await getMyProjects(authToken)) }
+    catch { /* silently ignore */ }
+    finally { setProjectsLoading(false) }
+  }
+
+  const handleSaveProject = async () => {
+    if (!authToken || !buildResult) return
+    setSavingProject(true); setSavedSuccess(false)
+    try {
+      const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+      await saveMyProject({
+        name: `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`,
+        infrastructure_type: activeBuildType,
+        zone_id: selectedZone?.zone.zone_id,
+        simulation_result: buildResult as unknown as Record<string, unknown>,
+      }, authToken)
+      setSavedSuccess(true)
+      setTimeout(() => setSavedSuccess(false), 3000)
+    } catch { /* silently ignore */ }
+    finally { setSavingProject(false) }
+  }
+
+  // ── AI handlers ────────────────────────────────────────────────────────────
+  const handleExplainZone = async () => {
+    if (!zone) return
+    setAiLoading(true); setAiError(null); setAiExplanation(null)
+    try {
+      const q = aiQuestion.trim() || 'What are the main environmental risks and sustainability challenges in this zone?'
+      setAiExplanation(await explainZone(zone.zone_id, q))
+    } catch { setAiError('AI explanation unavailable — try again.') }
+    finally { setAiLoading(false) }
+  }
+
+  const handleSuggestImprovements = async () => {
+    if (!zone) return
+    setAiLoading(true); setAiError(null); setAiSuggestions(null)
+    try { setAiSuggestions(await suggestImprovements(zone.zone_id)) }
+    catch { setAiError('Suggestions unavailable — try again.') }
+    finally { setAiLoading(false) }
+  }
+
+  const handleGenerateReport = async () => {
+    if (!zone) return
+    setAiLoading(true); setAiError(null); setAiReport(null)
+    try {
+      setAiReport(await generateSimulationReport({
+        zone_id: zone.zone_id,
+        simulation_result: applyResult as unknown as Record<string, unknown> | undefined,
+        action_applied: applyResult?.requested_action_type,
+      }))
+    } catch { setAiError('Report generation failed — try again.') }
+    finally { setAiLoading(false) }
+  }
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+
+  const zone = selectedZone?.zone
+
+  return (
+    <motion.div
+      initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+      transition={{ duration: 0.50, ease: 'easeInOut' }}
+      style={{ position: 'fixed', inset: 0, zIndex: 30, background: '#000' }}
+    >
+      <style>{HIDE_CHROME}</style>
+      <div ref={containerRef} style={{ position: 'absolute', inset: 0 }} />
+
+      <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1 }}>
+
+        {/* ── Top bar ─────────────────────────────────────────────────────── */}
+        <motion.div
+          initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.4, duration: 0.45, ease: 'easeOut' }}
+          style={{
+            position: 'absolute', top: 0, left: 0, right: 0,
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+            padding: '14px 24px', pointerEvents: 'auto',
+            background: 'linear-gradient(to bottom, rgba(0,0,0,0.65) 0%, transparent 100%)',
+          }}
+        >
+          <button onClick={onBack} style={btnStyle}>
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none">
+              <path d="M8.5 2L4 6.5l4.5 4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            Back
+          </button>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#34d399', boxShadow: '0 0 8px #34d399', display: 'inline-block' }} />
+            <span style={{ color: 'rgba(255,255,255,0.80)', fontSize: '0.74rem', fontWeight: 700, letterSpacing: '0.22em', textTransform: 'uppercase' }}>
+              Earth Twin · Live
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            {world && (
+              <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem', letterSpacing: '0.10em', textTransform: 'uppercase' }}>
+                {world.zones.length} zones · {world.current_year}
+              </span>
+            )}
+
+            <button onClick={handleOpenProjects} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', color: 'rgba(144,224,239,0.70)' }}>
+              📁 Projects
+            </button>
+
+            {authUser ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {authUser.email}
+                </span>
+                <button onClick={handleSignOut} style={{ ...btnStyle, fontSize: '0.58rem', padding: '5px 11px', color: 'rgba(248,113,113,0.70)', borderColor: 'rgba(248,113,113,0.22)' }}>
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              <button onClick={() => setShowSignIn(true)} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', background: 'rgba(52,211,153,0.08)', borderColor: 'rgba(52,211,153,0.28)', color: 'rgba(52,211,153,0.80)' }}>
+                Sign In
+              </button>
+            )}
+
+            <button onClick={handleReset} disabled={resetting} style={{ ...btnStyle, opacity: resetting ? 0.5 : 1, fontSize: '0.60rem', padding: '6px 14px' }}>
+              {resetting ? 'Resetting…' : 'Reset World'}
+            </button>
+          </div>
+        </motion.div>
+
+        {/* ── Left panel ──────────────────────────────────────────────────── */}
+        <motion.div
+          initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
+          transition={{ delay: 0.55, duration: 0.50, ease: 'easeOut' }}
+          style={{ position: 'absolute', top: '70px', left: '20px', width: '240px', pointerEvents: 'auto' }}
+        >
+          <GlassPanel style={{ padding: '16px', marginBottom: '12px' }}>
+            <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '12px' }}>Global State</div>
+            {loading && <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.68rem', textAlign: 'center', padding: '12px 0' }}>Loading…</div>}
+            {error && <div style={{ color: '#f87171', fontSize: '0.62rem', lineHeight: 1.5 }}>{error}</div>}
+            {world && !loading && (
+              <>
+                <StatBar label="Sustainability"  value={world.sustainability_score}  color="#34d399" />
+                <StatBar label="Global Temp °C"  value={world.global_temperature}   max={5} color="#f87171" />
+                <StatBar label="CO₂ Index"       value={world.global_co2_index}     max={1000} color="#fbbf24" />
+              </>
+            )}
+          </GlassPanel>
+
+          {world && (
+            <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: 'calc(100vh - 260px)', overflowY: 'auto' }}>
+              <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '10px' }}>Zones</div>
+              {world.zones.map(z => (
+                <button
+                  key={z.zone_id}
+                  onClick={() => handleZoneSelect(z.zone_id)}
+                  style={{
+                    display: 'block', width: '100%', textAlign: 'left',
+                    background: zone?.zone_id === z.zone_id ? 'rgba(144,224,239,0.10)' : 'transparent',
+                    border: `1px solid ${zone?.zone_id === z.zone_id ? 'rgba(144,224,239,0.25)' : 'transparent'}`,
+                    borderRadius: '8px', padding: '8px 10px', marginBottom: '4px', cursor: 'pointer', transition: 'all 0.18s',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
+                    <span style={{ color: 'rgba(255,255,255,0.85)', fontSize: '0.68rem', fontWeight: 600 }}>{z.name}</span>
+                    <RiskBadge level={z.risk_level} />
+                  </div>
+                  <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem' }}>
+                    Score: {z.sustainability_score.toFixed(0)} · {z.type}
+                  </div>
+                </button>
+              ))}
+            </GlassPanel>
+          )}
+        </motion.div>
+
+        {/* ── Right panel ─────────────────────────────────────────────────── */}
+        <AnimatePresence>
+          {selectedZone && zone && (
+            <motion.div
+              key={zone.zone_id}
+              initial={{ opacity: 0, x: 28 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 28 }}
+              transition={{ duration: 0.38, ease: [0.25, 0.46, 0.45, 0.94] }}
+              style={{ position: 'absolute', top: '70px', right: '20px', width: '300px', pointerEvents: 'auto' }}
+            >
+              <GlassPanel style={{ padding: '0', marginBottom: '10px', maxHeight: 'calc(100vh - 100px)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                {/* ── Sticky header: zone info + tabs ─────────────────────── */}
+                <div style={{ padding: '18px 18px 0', flexShrink: 0 }}>
+                  {/* Zone header */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
+                    <div>
+                      <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '3px' }}>{zone.name}</div>
+                      <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem' }}>{zone.type}</div>
+                    </div>
+                    <RiskBadge level={zone.risk_level} />
+                  </div>
+
+                  {selectedZone.risk_summary && (
+                    <p style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.62rem', lineHeight: 1.55, marginBottom: '12px' }}>
+                      {selectedZone.risk_summary}
+                    </p>
+                  )}
+
+                  {/* Tabs */}
+                  <div style={{ display: 'flex', gap: '5px', marginBottom: '14px' }}>
+                    {(['metrics', 'actions', 'build', 'result', 'ai'] as const).map(tab => (
+                      <button key={tab} onClick={() => setActiveTab(tab)} style={{
+                        flex: 1, padding: '5px 0',
+                        background: activeTab === tab ? (tab === 'build' ? 'rgba(251,191,36,0.15)' : 'rgba(144,224,239,0.15)') : 'rgba(255,255,255,0.04)',
+                        border: `1px solid ${activeTab === tab ? (tab === 'build' ? 'rgba(251,191,36,0.35)' : 'rgba(144,224,239,0.30)') : 'rgba(255,255,255,0.06)'}`,
+                        borderRadius: '6px', cursor: 'pointer',
+                        color: activeTab === tab ? (tab === 'build' ? 'rgba(251,191,36,0.95)' : 'rgba(144,224,239,0.90)') : 'rgba(255,255,255,0.40)',
+                        fontSize: '0.57rem', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'capitalize', transition: 'all 0.18s',
+                      }}>{tab}</button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* ── Scrollable tab content ───────────────────────────────── */}
+                <div className="et-scroll" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '2px 18px 18px' }}>
+                <AnimatePresence mode="wait">
+
+                  {/* ── Metrics ──────────────────────────────────────────── */}
+                  {activeTab === 'metrics' && (
+                    <motion.div key="metrics" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+                      <StatBar label="Sustainability"    value={zone.sustainability_score}  color="#34d399" />
+                      <StatBar label="Ecosystem Health"  value={zone.ecosystem_health}      color="#22d3ee" />
+                      <StatBar label="Biodiversity"      value={zone.biodiversity_score}    color="#a78bfa" />
+                      <StatBar label="Tree Cover %"      value={zone.tree_cover}            color="#4ade80" />
+                      <StatBar label="Pollution"         value={zone.pollution_level}       color="#f87171" invert />
+                      <StatBar label="Traffic"           value={zone.traffic_level}         color="#fb923c" invert />
+                      <StatBar label="Temperature °C"    value={zone.temperature}           max={50} color="#fbbf24" />
+
+                      {selectedZone.top_drivers.length > 0 && (
+                        <div style={{ marginTop: '12px' }}>
+                          <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Top Drivers</div>
+                          {selectedZone.top_drivers.slice(0, 4).map((d, i) => (
+                            <div key={i} style={{ color: 'rgba(255,255,255,0.60)', fontSize: '0.62rem', marginBottom: '4px', paddingLeft: '8px', borderLeft: '2px solid rgba(144,224,239,0.25)' }}>
+                              {d}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {selectedZone.recommended_focus && (
+                        <div style={{ marginTop: '10px', padding: '8px 10px', background: 'rgba(52,211,153,0.08)', borderRadius: '7px', border: '1px solid rgba(52,211,153,0.18)' }}>
+                          <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.56rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '4px' }}>Recommended Focus</div>
+                          <div style={{ color: 'rgba(255,255,255,0.70)', fontSize: '0.62rem', lineHeight: 1.5 }}>{selectedZone.recommended_focus}</div>
+                        </div>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {/* ── Actions ──────────────────────────────────────────── */}
+                  {activeTab === 'actions' && (
+                    <motion.div key="actions" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+                      <div style={{ marginBottom: '10px' }}>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Action</div>
+                        <select value={selectedAct} onChange={e => setSelectedAct(e.target.value)} style={selectStyle}>
+                          {ACTION_TYPES.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                        </select>
+                        <p style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.60rem', lineHeight: 1.5, marginTop: '6px' }}>
+                          {ACTION_TYPES.find(a => a.id === selectedAct)?.description}
+                        </p>
+                      </div>
+
+                      <SliderRow label="Intensity" value={intensity} min={1} max={10} onChange={setIntensity} />
+                      <SliderRow label="Duration (years)" value={duration} min={1} max={25} onChange={setDuration} />
+
+                      <button onClick={handleApply} disabled={applying} style={applyBtnStyle(applying)}>
+                        {applying ? 'Simulating…' : 'Apply Simulation'}
+                      </button>
+                    </motion.div>
+                  )}
+
+                  {/* ── Build ────────────────────────────────────────────── */}
+                  {activeTab === 'build' && (
+                    <motion.div key="build" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+
+                      {/* Type grid */}
+                      <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.57rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '8px' }}>Construction Type</div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '5px', marginBottom: '14px', opacity: drawPhase === 'placing' ? 0.45 : 1, pointerEvents: drawPhase === 'placing' ? 'none' : 'auto' }}>
+                        {CONSTRUCTION_TYPES.map(ct => (
+                          <button key={ct.id} onClick={() => {
+                            setActiveBuildType(ct.id)
+                            setBuildParams(Object.fromEntries(ct.params.map(p => [p.key, p.defaultVal])))
+                            setBuildResult(null)
+                          }} style={{
+                            padding: '8px 4px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px',
+                            background: activeBuildType === ct.id ? 'rgba(251,191,36,0.15)' : 'rgba(255,255,255,0.04)',
+                            border: `1px solid ${activeBuildType === ct.id ? 'rgba(251,191,36,0.40)' : 'rgba(255,255,255,0.07)'}`,
+                            borderRadius: '7px', cursor: 'pointer', transition: 'all 0.16s',
+                          }}>
+                            <span style={{ fontSize: '0.90rem', color: activeBuildType === ct.id ? '#fbbf24' : 'rgba(255,255,255,0.45)' }}>{ct.symbol}</span>
+                            <span style={{ fontSize: '0.48rem', fontWeight: 600, textAlign: 'center', lineHeight: 1.2, color: activeBuildType === ct.id ? 'rgba(251,191,36,0.90)' : 'rgba(255,255,255,0.38)' }}>{ct.name}</span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Parameter sliders */}
+                      {CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)?.params.map(p => (
+                        <SliderRow key={p.key} label={`${p.label}${p.unit ? ` (${p.unit})` : ''}`}
+                          value={buildParams[p.key] ?? p.defaultVal} min={p.min} max={p.max} step={p.step}
+                          onChange={v => setBuildParams(prev => ({ ...prev, [p.key]: v }))} accent="#fbbf24" />
+                      ))}
+                      <SliderRow label="Duration (years)" value={buildDuration} min={1} max={25} onChange={setBuildDuration} accent="#fbbf24" />
+
+                      {/* Draw on globe */}
+                      <div style={{ margin: '12px 0 10px', height: '1px', background: 'rgba(251,191,36,0.10)' }} />
+                      <div style={{ color: 'rgba(251,191,36,0.40)', fontSize: '0.55rem', letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: '7px' }}>
+                        Optional: Draw on Globe to measure geometry
+                      </div>
+                      {drawPhase === 'idle' ? (
+                        <button onClick={startDraw} style={{
+                          width: '100%', padding: '9px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+                          background: 'rgba(251,191,36,0.07)', border: '1px solid rgba(251,191,36,0.25)',
+                          borderRadius: '8px', cursor: 'pointer',
+                          color: 'rgba(251,191,36,0.70)', fontSize: '0.62rem', fontWeight: 600, letterSpacing: '0.06em',
+                          transition: 'all 0.18s', marginBottom: '10px',
+                        }}>
+                          <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+                            <path d="M10.5 1.5 L12.5 3.5 L5 11 L2 11.5 L2.5 8.5 Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" fill="none"/>
+                            <circle cx="2.25" cy="11.75" r="0.6" fill="currentColor"/>
+                          </svg>
+                          Draw on Globe
+                        </button>
+                      ) : (
+                        <motion.div
+                          animate={{ borderColor: ['rgba(251,191,36,0.25)', 'rgba(251,191,36,0.50)', 'rgba(251,191,36,0.25)'] }}
+                          transition={{ duration: 1.6, repeat: Infinity }}
+                          style={{ padding: '10px 12px', borderRadius: '8px', background: 'rgba(251,191,36,0.05)', border: '1px solid rgba(251,191,36,0.25)', textAlign: 'center', marginBottom: '10px' }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', marginBottom: '3px' }}>
+                            <span style={{ width: '5px', height: '5px', borderRadius: '50%', background: '#fbbf24', display: 'inline-block' }} />
+                            <span style={{ color: '#fbbf24', fontSize: '0.60rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.10em' }}>Drawing Active</span>
+                          </div>
+                          <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.55rem' }}>
+                            Click globe to place points · <strong style={{ color: '#34d399' }}>✓ Done</strong> to apply to sliders
+                          </div>
+                        </motion.div>
+                      )}
+
+                      {/* Geometry badge — shown after drawing */}
+                      {resolveResult && drawPhase === 'idle' && (
+                        <div style={{ marginBottom: '10px', padding: '7px 10px', background: 'rgba(251,191,36,0.07)', border: '1px solid rgba(251,191,36,0.18)', borderRadius: '7px', display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+                          {resolveResult.derived_length_m    != null && <span style={{ color: 'rgba(255,255,255,0.70)', fontSize: '0.60rem' }}>📏 {(resolveResult.derived_length_m / 1000).toFixed(2)} km</span>}
+                          {resolveResult.derived_footprint_acres != null && <span style={{ color: 'rgba(255,255,255,0.70)', fontSize: '0.60rem' }}>📐 {resolveResult.derived_footprint_acres.toFixed(1)} ac</span>}
+                          <span style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.58rem' }}>{drawPoints.length} pts drawn</span>
+                        </div>
+                      )}
+
+                      {/* Simulate button */}
+                      <button onClick={handleBuild} disabled={isBuilding} style={{
+                        width: '100%', padding: '11px',
+                        background: isBuilding ? 'rgba(251,191,36,0.06)' : 'linear-gradient(135deg, rgba(251,191,36,0.26) 0%, rgba(251,191,36,0.12) 100%)',
+                        border: '1px solid rgba(251,191,36,0.40)', borderRadius: '9px',
+                        cursor: isBuilding ? 'default' : 'pointer',
+                        color: isBuilding ? 'rgba(251,191,36,0.38)' : '#fbbf24',
+                        fontSize: '0.70rem', fontWeight: 800, letterSpacing: '0.12em', textTransform: 'uppercase',
+                        transition: 'all 0.20s', boxShadow: isBuilding ? 'none' : '0 0 22px rgba(251,191,36,0.14)',
+                        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+                      }}>
+                        {isBuilding ? 'Simulating…' : (
+                          <><svg width="13" height="13" viewBox="0 0 13 13" fill="none"><polygon points="2,1.5 11.5,6.5 2,11.5" fill="currentColor"/></svg>Simulate Infrastructure</>
+                        )}
+                      </button>
+
+                      {/* Results */}
+                      {buildResult && !isBuilding && (
+                        <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.30 }}>
+                          <div style={{ height: '1px', background: 'rgba(251,191,36,0.15)', margin: '14px 0 10px' }} />
+                          <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.57rem', letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: '9px' }}>Projected Impact</div>
+                          <DeltaRow label="Sustainability"  value={buildResult.delta_sustainability}  unit="pts"  />
+                          <DeltaRow label="Temperature"     value={-buildResult.delta_temperature}    unit="°C"   />
+                          <DeltaRow label="CO₂"            value={-buildResult.delta_co2}            unit="ppm"  />
+                          <DeltaRow label="Biodiversity"    value={buildResult.delta_biodiversity}    unit="pts"  />
+                          <DeltaRow label="Land Disturbed"  value={-buildResult.land_cleared_sqkm}   unit="sqkm" />
+                          <div style={{ margin: '8px 0' }}>
+                            <span style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', textTransform: 'uppercase' }}>Risk: </span>
+                            <RiskBadge level={buildResult.new_risk_level} />
+                          </div>
+                          <p style={{ color: 'rgba(255,255,255,0.48)', fontSize: '0.62rem', lineHeight: 1.65, fontStyle: 'italic', marginTop: '8px' }}>"{buildResult.narrative}"</p>
+
+                          {/* Save to My Projects */}
+                          <button
+                            onClick={authToken ? handleSaveProject : () => setShowSignIn(true)}
+                            disabled={savingProject}
+                            style={{
+                              width: '100%', marginTop: '12px', padding: '8px',
+                              background: savedSuccess ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)',
+                              border: `1px solid ${savedSuccess ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`,
+                              borderRadius: '8px', cursor: savingProject ? 'default' : 'pointer',
+                              color: savedSuccess ? '#34d399' : 'rgba(52,211,153,0.70)',
+                              fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em',
+                              transition: 'all 0.20s',
+                            }}
+                          >
+                            {savingProject ? 'Saving…' : savedSuccess ? '✓ Saved to Projects' : authToken ? '↑ Save to My Projects' : '🔒 Sign In to Save'}
+                          </button>
+                        </motion.div>
+                      )}
+                    </motion.div>
+                  )}
+
+                  {/* ── Result ───────────────────────────────────────────── */}
+                  {activeTab === 'result' && (
+                    <motion.div key="result" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+                      {!applyResult ? (
+                        <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.65rem', textAlign: 'center', padding: '12px 0' }}>Run a simulation to see results.</div>
+                      ) : (
+                        <>
+                          <div style={{ marginBottom: '10px' }}>
+                            <DeltaRow label="Sustainability"    value={applyResult.after.sustainability_score - applyResult.before.sustainability_score} unit="pts" />
+                            <DeltaRow label="Ecosystem Health"  value={applyResult.delta.ecosystem_health}    unit="pts" />
+                            <DeltaRow label="Biodiversity"      value={applyResult.delta.biodiversity_score}  unit="pts" />
+                            <DeltaRow label="Tree Cover"        value={applyResult.delta.tree_cover}          unit="%"   />
+                            <DeltaRow label="Pollution"         value={-applyResult.delta.pollution_level}    unit="pts" />
+                            <DeltaRow label="Temperature"       value={-applyResult.delta.temperature}        unit="°C"  />
+                          </div>
+                          <div style={{ marginBottom: '10px' }}><span style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', textTransform: 'uppercase' }}>Risk: </span><RiskBadge level={applyResult.risk_level} /></div>
+                          {applyResult.derived_effects.length > 0 && (
+                            <div style={{ marginBottom: '10px' }}>
+                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '6px' }}>Derived Effects</div>
+                              {applyResult.derived_effects.slice(0, 3).map((e, i) => (
+                                <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(144,224,239,0.25)' }}>{e}</div>
+                              ))}
+                            </div>
+                          )}
+                          {applyResult.summary_text && (
+                            <p style={{ color: 'rgba(255,255,255,0.50)', fontSize: '0.62rem', lineHeight: 1.65, fontStyle: 'italic' }}>
+                              "{applyResult.summary_text}"
+                            </p>
+                          )}
+                        </>
+                      )}
+                    </motion.div>
+                  )}
+                  {/* ── AI ───────────────────────────────────────────────── */}
+                  {activeTab === 'ai' && (
+                    <motion.div key="ai" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+
+                      {/* Explain Zone */}
+                      <div style={{ marginBottom: '14px' }}>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Ask AI About This Zone</div>
+                        <textarea
+                          value={aiQuestion}
+                          onChange={e => setAiQuestion(e.target.value)}
+                          placeholder="What are the main risks here? How can we improve sustainability?"
+                          rows={2}
+                          style={{
+                            width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none',
+                            background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)',
+                            color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5,
+                            fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box',
+                          }}
+                        />
+                        <button onClick={handleExplainZone} disabled={aiLoading} style={{
+                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
+                          background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)',
+                          color: 'rgba(144,224,239,0.80)', fontSize: '0.62rem', fontWeight: 600,
+                          transition: 'all 0.18s',
+                        }}>
+                          {aiLoading && !aiSuggestions && !aiReport ? 'Thinking…' : '✦ Explain Zone'}
+                        </button>
+                        {aiExplanation && (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(144,224,239,0.05)', border: '1px solid rgba(144,224,239,0.12)', borderRadius: '8px' }}>
+                            <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiExplanation.answer}</p>
+                            {aiExplanation.bullets.length > 0 && (
+                              <ul style={{ margin: 0, paddingLeft: '14px' }}>
+                                {aiExplanation.bullets.map((b, i) => (
+                                  <li key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '2px' }}>{b}</li>
+                                ))}
+                              </ul>
+                            )}
+                            {aiExplanation.recommended_actions.length > 0 && (
+                              <div style={{ marginTop: '8px' }}>
+                                <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '4px' }}>Recommended Actions</div>
+                                {aiExplanation.recommended_actions.map((a, i) => (
+                                  <div key={i} style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', marginBottom: '2px' }}>→ {a}</div>
+                                ))}
+                              </div>
+                            )}
+                          </motion.div>
+                        )}
+                      </div>
+
+                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
+
+                      {/* Suggest Improvements */}
+                      <div style={{ marginBottom: '14px' }}>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Suggest Improvements</div>
+                        <button onClick={handleSuggestImprovements} disabled={aiLoading} style={{
+                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
+                          background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)',
+                          color: 'rgba(167,139,250,0.80)', fontSize: '0.62rem', fontWeight: 600,
+                          transition: 'all 0.18s',
+                        }}>
+                          {aiLoading && !aiExplanation && !aiReport ? 'Thinking…' : '⟳ Get Improvement Plan'}
+                        </button>
+                        {aiSuggestions && (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.05)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
+                            {aiSuggestions.priority_actions.length > 0 && (
+                              <div style={{ marginBottom: '8px' }}>
+                                <div style={{ color: 'rgba(167,139,250,0.60)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '5px' }}>Priority Actions</div>
+                                {aiSuggestions.priority_actions.map((a, i) => (
+                                  <div key={i} style={{ color: 'rgba(167,139,250,0.85)', fontSize: '0.60rem', marginBottom: '3px' }}>▸ {a}</div>
+                                ))}
+                              </div>
+                            )}
+                            {aiSuggestions.suggestions.map((s, i) => (
+                              <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(167,139,250,0.25)' }}>{s}</div>
+                            ))}
+                            {aiSuggestions.reasoning && (
+                              <p style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.58rem', lineHeight: 1.55, marginTop: '8px', fontStyle: 'italic' }}>{aiSuggestions.reasoning}</p>
+                            )}
+                          </motion.div>
+                        )}
+                      </div>
+
+                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
+
+                      {/* Generate Report */}
+                      <div>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Simulation Report</div>
+                        <button onClick={handleGenerateReport} disabled={aiLoading} style={{
+                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
+                          background: 'rgba(251,191,36,0.07)', border: '1px solid rgba(251,191,36,0.22)',
+                          color: 'rgba(251,191,36,0.80)', fontSize: '0.62rem', fontWeight: 600,
+                          transition: 'all 0.18s',
+                        }}>
+                          {aiLoading && !aiExplanation && !aiSuggestions ? 'Generating…' : '⬡ Generate Report'}
+                        </button>
+                        {aiReport && (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(251,191,36,0.05)', border: '1px solid rgba(251,191,36,0.14)', borderRadius: '8px' }}>
+                            <p style={{ color: 'rgba(255,255,255,0.68)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiReport.report_text}</p>
+                            {aiReport.key_findings.length > 0 && (
+                              <div style={{ marginBottom: '8px' }}>
+                                <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '5px' }}>Key Findings</div>
+                                {aiReport.key_findings.map((f, i) => <div key={i} style={{ color: 'rgba(251,191,36,0.80)', fontSize: '0.60rem', marginBottom: '3px' }}>· {f}</div>)}
+                              </div>
+                            )}
+                            {aiReport.recommendations.map((r, i) => (
+                              <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(251,191,36,0.25)' }}>{r}</div>
+                            ))}
+                            {aiReport.pdf_url && (
+                              <a href={aiReport.pdf_url} target="_blank" rel="noreferrer"
+                                style={{ display: 'inline-block', marginTop: '8px', color: 'rgba(251,191,36,0.70)', fontSize: '0.58rem', textDecoration: 'underline' }}>
+                                ↗ Download PDF Report
+                              </a>
+                            )}
+                          </motion.div>
+                        )}
+                      </div>
+
+                      {aiError && <div style={{ marginTop: '10px', color: '#f87171', fontSize: '0.60rem' }}>{aiError}</div>}
+                    </motion.div>
+                  )}
+
+                </AnimatePresence>
+                </div>{/* end scrollable content */}
+              </GlassPanel>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* ── Draw-on-map HUD ─────────────────────────────────────────────── */}
+        {drawMode && <style>{'.cesium-viewer canvas { cursor: crosshair !important; }'}</style>}
+        <AnimatePresence>
+          {drawMode && (
+            <motion.div
+              key="draw-hud"
+              initial={{ opacity: 0, y: 20, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0,  scale: 1.00 }}
+              exit={{    opacity: 0, y: 14, scale: 0.96 }}
+              transition={{ duration: 0.30, ease: [0.25, 0.46, 0.45, 0.94] }}
+              style={{ position: 'absolute', bottom: '44px', left: '50%', transform: 'translateX(-50%)', pointerEvents: 'auto', zIndex: 10 }}
+            >
+              <div style={{
+                background: 'rgba(4,16,28,0.90)', backdropFilter: 'blur(26px)', WebkitBackdropFilter: 'blur(26px)',
+                border: '1px solid rgba(251,191,36,0.40)', borderRadius: '18px',
+                padding: '14px 22px', display: 'flex', alignItems: 'center', gap: '20px',
+                boxShadow: '0 10px 50px rgba(0,0,0,0.65), 0 0 28px rgba(251,191,36,0.10)',
+              }}>
+                {/* Label + tool */}
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', marginBottom: '3px' }}>
+                    <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#fbbf24', boxShadow: '0 0 8px #fbbf24', display: 'inline-block', animation: 'pulse 1.4s ease-in-out infinite' }} />
+                    <span style={{ color: '#fbbf24', fontSize: '0.62rem', fontWeight: 700, letterSpacing: '0.14em', textTransform: 'uppercase' }}>
+                      Drawing · {CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)?.name ?? activeBuildType}
+                    </span>
+                  </div>
+                  <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.57rem' }}>
+                    {(() => {
+                      const minPts = drawTool === 'line' ? 2 : 3
+                      const need   = Math.max(0, minPts - drawPoints.length)
+                      return need > 0 ? `Click globe to place ${need} more point${need > 1 ? 's' : ''}` : `${drawPoints.length} pts · ready to assess`
+                    })()}
+                  </div>
+                </div>
+
+                {/* Point indicator dots */}
+                <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
+                  {drawPoints.map((_, i) => (
+                    <span key={i} style={{ width: '9px', height: '9px', borderRadius: '50%', background: '#fbbf24', boxShadow: '0 0 7px #fbbf24aa' }} />
+                  ))}
+                  {Array.from({ length: Math.max(0, (drawTool === 'line' ? 2 : 3) - drawPoints.length) }).map((_, i) => (
+                    <span key={`e${i}`} style={{ width: '9px', height: '9px', borderRadius: '50%', background: 'rgba(251,191,36,0.20)', border: '1px dashed rgba(251,191,36,0.50)' }} />
+                  ))}
+                </div>
+
+                {/* Resolve preview (brief) */}
+                {resolveResult && (
+                  <div style={{ padding: '5px 10px', background: 'rgba(251,191,36,0.10)', border: '1px solid rgba(251,191,36,0.25)', borderRadius: '8px' }}>
+                    {resolveResult.derived_length_m    != null && <div style={{ color: 'rgba(255,255,255,0.75)', fontSize: '0.58rem' }}>{(resolveResult.derived_length_m / 1000).toFixed(2)} km</div>}
+                    {resolveResult.derived_area_sq_m   != null && <div style={{ color: 'rgba(255,255,255,0.75)', fontSize: '0.58rem' }}>{(resolveResult.derived_area_sq_m / 10000).toFixed(1)} ha</div>}
+                    {resolveResult.derived_footprint_acres != null && <div style={{ color: 'rgba(255,255,255,0.75)', fontSize: '0.58rem' }}>{resolveResult.derived_footprint_acres.toFixed(1)} acres</div>}
+                  </div>
+                )}
+
+                {/* Controls */}
+                <div style={{ display: 'flex', gap: '7px', alignItems: 'center' }}>
+                  {/* Undo last point */}
+                  <button onClick={undoLastPoint} disabled={drawPoints.length === 0} title="Undo last point" style={{
+                    padding: '7px 11px', borderRadius: '8px', cursor: drawPoints.length === 0 ? 'default' : 'pointer',
+                    background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.12)',
+                    color: drawPoints.length === 0 ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.70)',
+                    fontSize: '0.60rem', fontWeight: 600, transition: 'all 0.16s',
+                  }}>↩</button>
+
+                  {/* Cancel — wipes everything */}
+                  <button onClick={cancelDraw} title="Cancel drawing" style={{
+                    padding: '7px 12px', borderRadius: '8px', cursor: 'pointer',
+                    background: 'rgba(248,113,113,0.10)', border: '1px solid rgba(248,113,113,0.28)',
+                    color: 'rgba(248,113,113,0.80)', fontSize: '0.60rem', fontWeight: 600, transition: 'all 0.16s',
+                  }}>✕</button>
+
+                  {/* Tick — locks geometry, enters review phase */}
+                  <motion.button
+                    onClick={finishDraw}
+                    disabled={drawPoints.length < (drawTool === 'line' ? 2 : 3)}
+                    animate={drawPoints.length >= (drawTool === 'line' ? 2 : 3)
+                      ? { scale: [1, 1.06, 1], boxShadow: ['0 0 0px rgba(52,211,153,0)', '0 0 22px rgba(52,211,153,0.45)', '0 0 12px rgba(52,211,153,0.25)'] }
+                      : {}}
+                    transition={{ duration: 0.5, repeat: Infinity, repeatDelay: 1.8 }}
+                    style={{
+                      padding: '7px 18px', borderRadius: '9px',
+                      cursor: drawPoints.length < (drawTool === 'line' ? 2 : 3) ? 'default' : 'pointer',
+                      background: drawPoints.length >= (drawTool === 'line' ? 2 : 3)
+                        ? 'linear-gradient(135deg, rgba(52,211,153,0.28) 0%, rgba(52,211,153,0.14) 100%)'
+                        : 'rgba(52,211,153,0.06)',
+                      border: `1px solid ${drawPoints.length >= (drawTool === 'line' ? 2 : 3) ? 'rgba(52,211,153,0.55)' : 'rgba(52,211,153,0.18)'}`,
+                      color: drawPoints.length >= (drawTool === 'line' ? 2 : 3) ? '#34d399' : 'rgba(52,211,153,0.30)',
+                      fontSize: '0.68rem', fontWeight: 800, letterSpacing: '0.04em', transition: 'background 0.2s, border-color 0.2s, color 0.2s',
+                      display: 'flex', alignItems: 'center', gap: '6px',
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 13 13" fill="none">
+                      <path d="M2 6.5 L5.5 10 L11 3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
+                    </svg>
+                    Done
+                  </motion.button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <motion.div
+          initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 1.0, duration: 0.5 }}
+          style={{ position: 'absolute', bottom: '16px', left: '50%', transform: 'translateX(-50%)', color: 'rgba(144,224,239,0.18)', fontSize: '0.55rem', letterSpacing: '0.16em', textTransform: 'uppercase', whiteSpace: 'nowrap' }}
+        >
+          Earth Twin · CesiumJS · Bing Imagery · OSM Buildings
+        </motion.div>
+
+        {/* ── Sign In Modal ────────────────────────────────────────────────── */}
+        <AnimatePresence>
+          {showSignIn && (
+            <motion.div
+              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+              style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(6px)', pointerEvents: 'auto' }}
+              onClick={e => { if (e.target === e.currentTarget) { setShowSignIn(false); setAuthError(null) } }}
+            >
+              <motion.div
+                initial={{ opacity: 0, scale: 0.94, y: 18 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.94 }}
+                transition={{ duration: 0.28, ease: [0.25, 0.46, 0.45, 0.94] }}
+                style={{ background: 'rgba(4,22,38,0.96)', border: '1px solid rgba(144,224,239,0.18)', borderRadius: '18px', padding: '32px 28px', width: '340px', boxShadow: '0 24px 80px rgba(0,0,0,0.70)' }}
+              >
+                <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '6px' }}>Earth Twin</div>
+                <h2 style={{ color: '#fff', fontSize: '1.25rem', fontWeight: 800, letterSpacing: '-0.02em', margin: '0 0 6px' }}>Sign In</h2>
+                <p style={{ color: 'rgba(255,255,255,0.40)', fontSize: '0.62rem', lineHeight: 1.6, margin: '0 0 22px' }}>
+                  Paste your Supabase access token to enable My Projects and saved simulations.
+                </p>
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Access Token</div>
+                  <input
+                    type="password"
+                    value={tokenInput}
+                    onChange={e => setTokenInput(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') handleSignIn() }}
+                    placeholder="eyJ…"
+                    style={{
+                      width: '100%', padding: '10px 12px', borderRadius: '8px', boxSizing: 'border-box',
+                      background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(144,224,239,0.18)',
+                      color: 'rgba(255,255,255,0.80)', fontSize: '0.65rem', fontFamily: 'monospace', outline: 'none',
+                    }}
+                  />
+                </div>
+                {authError && <div style={{ color: '#f87171', fontSize: '0.60rem', marginBottom: '10px' }}>{authError}</div>}
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button onClick={() => { setShowSignIn(false); setAuthError(null); setTokenInput('') }} style={{ flex: 1, padding: '10px', borderRadius: '8px', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.10)', color: 'rgba(255,255,255,0.50)', fontSize: '0.62rem', cursor: 'pointer' }}>
+                    Cancel
+                  </button>
+                  <button onClick={handleSignIn} disabled={authLoading || !tokenInput.trim()} style={{ flex: 2, padding: '10px', borderRadius: '8px', background: 'linear-gradient(135deg, rgba(52,211,153,0.22) 0%, rgba(52,211,153,0.10) 100%)', border: '1px solid rgba(52,211,153,0.38)', color: '#34d399', fontSize: '0.62rem', fontWeight: 700, cursor: authLoading ? 'default' : 'pointer', opacity: authLoading ? 0.6 : 1 }}>
+                    {authLoading ? 'Verifying…' : 'Sign In'}
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* ── My Projects Panel ────────────────────────────────────────────── */}
+        <AnimatePresence>
+          {showProjects && (
+            <motion.div
+              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+              style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'flex', justifyContent: 'flex-end', background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)', pointerEvents: 'auto' }}
+              onClick={e => { if (e.target === e.currentTarget) setShowProjects(false) }}
+            >
+              <motion.div
+                initial={{ x: 360, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 360, opacity: 0 }}
+                transition={{ duration: 0.32, ease: [0.25, 0.46, 0.45, 0.94] }}
+                style={{ width: '340px', height: '100%', background: 'rgba(4,18,32,0.97)', border: '0 0 0 1px', borderLeft: '1px solid rgba(144,224,239,0.12)', display: 'flex', flexDirection: 'column', padding: '28px 22px', gap: '0', boxShadow: '-20px 0 60px rgba(0,0,0,0.55)' }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+                  <div>
+                    <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '4px' }}>Earth Twin</div>
+                    <h2 style={{ color: '#fff', fontSize: '1.05rem', fontWeight: 800, margin: 0 }}>My Projects</h2>
+                  </div>
+                  <button onClick={() => setShowProjects(false)} style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.10)', borderRadius: '8px', color: 'rgba(255,255,255,0.50)', fontSize: '0.70rem', padding: '6px 12px', cursor: 'pointer' }}>✕</button>
+                </div>
+
+                {!authToken ? (
+                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '14px' }}>
+                    <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.70rem', textAlign: 'center', lineHeight: 1.6 }}>Sign in to view and save your simulation projects.</div>
+                    <button onClick={() => { setShowProjects(false); setShowSignIn(true) }} style={{ padding: '10px 24px', borderRadius: '9px', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: '#34d399', fontSize: '0.65rem', fontWeight: 700, cursor: 'pointer' }}>
+                      Sign In
+                    </button>
+                  </div>
+                ) : projectsLoading ? (
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.35)', fontSize: '0.68rem' }}>Loading projects…</div>
+                ) : myProjects.length === 0 ? (
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.30)', fontSize: '0.68rem', textAlign: 'center', lineHeight: 1.7 }}>
+                    No saved projects yet.<br/>Simulate infrastructure and save results here.
+                  </div>
+                ) : (
+                  <div style={{ flex: 1, overflowY: 'auto' }} className="et-scroll">
+                    {myProjects.map(p => (
+                      <div key={p.project_id} style={{ padding: '12px 14px', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.10)', borderRadius: '10px', marginBottom: '8px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '5px' }}>
+                          <div style={{ color: '#fff', fontSize: '0.70rem', fontWeight: 600 }}>{p.name}</div>
+                          {p.verdict && <RiskBadge level={p.verdict} />}
+                        </div>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{p.infrastructure_type.replace(/_/g, ' ')}</div>
+                        {p.sustainability_score != null && <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.58rem' }}>Score: {p.sustainability_score.toFixed(1)}</div>}
+                        <div style={{ color: 'rgba(255,255,255,0.25)', fontSize: '0.55rem', marginTop: '5px' }}>{new Date(p.created_at).toLocaleDateString()}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+      </div>
+    </motion.div>
+  )
+}
+
+// ── Small reusable pieces ─────────────────────────────────────────────────────
+
+function SliderRow({ label, value, min, max, step = 1, onChange, accent = '#38c8e0' }: {
+  label: string; value: number; min: number; max: number; step?: number; onChange: (v: number) => void; accent?: string
+}) {
+  return (
+    <div style={{ marginBottom: '11px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '5px' }}>
+        <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{label}</span>
+        <span style={{ color: 'rgba(255,255,255,0.80)', fontSize: '0.65rem', fontWeight: 700 }}>{value.toLocaleString()}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={e => onChange(+e.target.value)} style={{ width: '100%', accentColor: accent, cursor: 'pointer' }} />
+    </div>
+  )
+}
+
+function DeltaRow({ label, value, unit }: { label: string; value: number; unit: string }) {
+  const positive = value >= 0
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px' }}>
+      <span style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.63rem' }}>{label}</span>
+      <span style={{ color: positive ? '#34d399' : '#f87171', fontSize: '0.70rem', fontWeight: 700 }}>
+        {positive ? '+' : ''}{value.toFixed(2)} {unit}
+      </span>
+    </div>
+  )
+}
+
+// ── Style constants ───────────────────────────────────────────────────────────
+
+const btnStyle: React.CSSProperties = {
+  background: 'rgba(255,255,255,0.06)', backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)',
+  border: '1px solid rgba(144,224,239,0.20)', borderRadius: '999px', cursor: 'pointer',
+  color: 'rgba(144,224,239,0.80)', fontSize: '0.78rem', fontWeight: 500, letterSpacing: '0.08em', textTransform: 'uppercase',
+  display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '8px 18px',
+  transition: 'color 0.18s, border-color 0.18s, background 0.18s',
+}
+
+const selectStyle: React.CSSProperties = {
+  width: '100%', background: 'rgba(4,28,45,0.80)', border: '1px solid rgba(144,224,239,0.20)',
+  borderRadius: '7px', color: 'rgba(255,255,255,0.75)', fontSize: '0.68rem', padding: '7px 10px', outline: 'none', cursor: 'pointer',
+}
+
+const applyBtnStyle = (disabled: boolean): React.CSSProperties => ({
+  width: '100%', padding: '10px',
+  background: disabled ? 'rgba(144,224,239,0.08)' : 'linear-gradient(135deg, rgba(56,200,224,0.22) 0%, rgba(56,200,224,0.12) 100%)',
+  border: '1px solid rgba(144,224,239,0.30)', borderRadius: '8px', cursor: disabled ? 'default' : 'pointer',
+  color: disabled ? 'rgba(144,224,239,0.45)' : 'rgba(144,224,239,0.90)',
+  fontSize: '0.70rem', fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', transition: 'all 0.20s',
+})
