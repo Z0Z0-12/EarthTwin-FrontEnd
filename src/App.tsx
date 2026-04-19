@@ -248,6 +248,30 @@ export default function App() {
           animate={{ y: earthHoverActive ? -12 : 0 }}
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         >
+          {isMobile && isReady && inScene && (
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35, ease: 'easeOut' }}
+              style={{
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top: '-24px',
+                zIndex: 2,
+                pointerEvents: 'none',
+                textAlign: 'center',
+                color: 'rgba(255,255,255,0.88)',
+                fontSize: '0.82rem',
+                fontWeight: 800,
+                letterSpacing: '0.18em',
+                textTransform: 'uppercase',
+                textShadow: '0 0 10px rgba(72,202,228,0.30)',
+              }}
+            >
+              Click Me
+            </motion.div>
+          )}
           <motion.div
             style={{ width: '100%', height: '100%' }}
             animate={{ scale: earthHoverActive ? 1.06 : 1 }}

@@ -37,13 +37,17 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: Earth
       const isCoarse = e.pointerType === 'touch' || e.pointerType === 'pen' || window.matchMedia('(pointer: coarse)').matches
       coarseTap.current = isCoarse
 
-      const rect = canvas.getBoundingClientRect()
-      const centerX = rect.left + rect.width / 2
-      const centerY = rect.top + rect.height / 2
-      const distFromCenter = Math.hypot(e.clientX - centerX, e.clientY - centerY)
-      const globeRadius = Math.min(rect.width, rect.height) * 0.36
-      const hitPadding = isCoarse ? 42 : 22
-      tapEligible.current = distFromCenter <= globeRadius + hitPadding
+      if (isCoarse) {
+        // Mobile/pen: make dashboard entry forgiving across the globe touch area.
+        tapEligible.current = true
+      } else {
+        const rect = canvas.getBoundingClientRect()
+        const centerX = rect.left + rect.width / 2
+        const centerY = rect.top + rect.height / 2
+        const distFromCenter = Math.hypot(e.clientX - centerX, e.clientY - centerY)
+        const globeRadius = Math.min(rect.width, rect.height) * 0.5
+        tapEligible.current = distFromCenter <= globeRadius + 16
+      }
 
       isDragging.current   = true
       dragDistance.current = 0
@@ -60,7 +64,7 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: Earth
       lastX.current           = e.clientX
     }
     const onUp = (e: PointerEvent) => {
-      const clickThreshold = coarseTap.current ? 12 : 4
+      const clickThreshold = coarseTap.current ? 16 : 4
       const wasClick = dragDistance.current < clickThreshold && tapEligible.current
       isDragging.current = false
       if (canvas.hasPointerCapture?.(e.pointerId)) {
