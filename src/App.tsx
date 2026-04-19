@@ -3,9 +3,8 @@ import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence, useMotionValue, useSpring, useTransform, animate } from 'framer-motion'
 import Navbar from '@/components/layout/Navbar'
 import EarthScene from '@/components/scene/EarthScene'
-import Bubbles from '@/components/ui/Bubbles'
-import WaterTexture from '@/components/ui/WaterTexture'
-import WaterSurface from '@/components/ui/WaterSurface'
+import Stars from '@/components/ui/Stars'
+import SpaceAtmosphere from '@/components/ui/SpaceAtmosphere'
 import SectionTimeline from '@/components/ui/SectionTimeline'
 import SectionPage from '@/pages/SectionPage'
 
@@ -80,11 +79,21 @@ export default function App() {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
       if (phaseRef.current !== 'scene') return
-      scrollProg.set(Math.min(1, Math.max(0, scrollProg.get() + e.deltaY / 600)))
+      if (e.deltaY <= 0) return
+      scrollProg.set(Math.min(1, scrollProg.get() + e.deltaY / 600))
     }
     window.addEventListener('wheel', onWheel, { passive: false })
     return () => window.removeEventListener('wheel', onWheel)
   }, [scrollProg])
+
+  // ── Auto-scroll on mount: slide Earth left + reveal timeline ────────────
+  useEffect(() => {
+    const t = setTimeout(() => {
+      animate(scrollProg, 1, { duration: 2.8, ease: [0.25, 0.46, 0.45, 0.94] })
+    }, 900)
+    return () => clearTimeout(t)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // ── Dashboard: double-click globe → zoom in → dashboard ─────────────────
   const handleDashboard = async () => {
@@ -179,10 +188,10 @@ export default function App() {
     <div
       className="relative w-full h-screen overflow-hidden"
       style={{
-        background: 'linear-gradient(180deg, #063d58 0%, #085e7a 18%, #0a7490 32%, #0e8eab 52%, #1aa8c8 72%, #28bcd6 88%, #38c8e0 100%)',
+        background: '#000',
       }}
     >
-      <WaterTexture />
+      <Stars />
       <Navbar />
 
       {/* Earth container — always absolute */}
@@ -213,12 +222,7 @@ export default function App() {
         </motion.div>
       </div>
 
-      <WaterTexture overlay />
-      <WaterSurface />
-
-      <div className="absolute inset-0" style={{ zIndex: 7, pointerEvents: 'none' }}>
-        <Bubbles />
-      </div>
+      <SpaceAtmosphere />
 
       {/* Timeline — only in scene phase */}
       {inScene && <SectionTimeline progress={spring} onNavigate={handleNavigate} />}
