@@ -257,11 +257,13 @@ export interface ProjectReportGenerationResponse {
 }
 
 export interface SaveProjectRequest {
-  name:                string
-  infrastructure_type: string
-  zone_id?:            string
-  simulation_result?:  Record<string, unknown>
-  text_planning?:      MyProject['text_planning']
+  name:                  string
+  infrastructure_type:   string
+  zone_id?:              string
+  location?:             { latitude: number; longitude: number }
+  mitigation_commitment?:MitigationCommitment
+  simulation_result?:    Record<string, unknown>
+  text_planning?:        MyProject['text_planning']
 }
 
 // ── Text Planning ─────────────────────────────────────────────────────────────
