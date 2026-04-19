@@ -19,6 +19,8 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: Earth
   const dragDistance = useRef(0)
   const lastX        = useRef(0)
   const spinVelocity = useRef(0)
+  const tapEligible  = useRef(true)
+  const coarseTap    = useRef(false)
   // Ref keeps the callback fresh without forcing the effect to re-run
   const onClickRef   = useRef(onSingleClick)
   useEffect(() => { onClickRef.current = onSingleClick }, [onSingleClick])
@@ -32,11 +34,22 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: Earth
     const canvas = gl.domElement
 
     const onDown = (e: PointerEvent) => {
+      const isCoarse = e.pointerType === 'touch' || e.pointerType === 'pen' || window.matchMedia('(pointer: coarse)').matches
+      coarseTap.current = isCoarse
+
+      const rect = canvas.getBoundingClientRect()
+      const centerX = rect.left + rect.width / 2
+      const centerY = rect.top + rect.height / 2
+      const distFromCenter = Math.hypot(e.clientX - centerX, e.clientY - centerY)
+      const globeRadius = Math.min(rect.width, rect.height) * 0.36
+      const hitPadding = isCoarse ? 42 : 22
+      tapEligible.current = distFromCenter <= globeRadius + hitPadding
+
       isDragging.current   = true
       dragDistance.current = 0
       lastX.current        = e.clientX
       spinVelocity.current = 0
-      canvas.setPointerCapture(e.pointerId)
+      try { canvas.setPointerCapture(e.pointerId) } catch { /* no-op */ }
     }
     const onMove = (e: PointerEvent) => {
       if (!isDragging.current || !ref.current) return
@@ -47,9 +60,12 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: Earth
       lastX.current           = e.clientX
     }
     const onUp = (e: PointerEvent) => {
-      const wasClick = dragDistance.current < 3
+      const clickThreshold = coarseTap.current ? 12 : 4
+      const wasClick = dragDistance.current < clickThreshold && tapEligible.current
       isDragging.current = false
-      canvas.releasePointerCapture(e.pointerId)
+      if (canvas.hasPointerCapture?.(e.pointerId)) {
+        try { canvas.releasePointerCapture(e.pointerId) } catch { /* no-op */ }
+      }
       if (wasClick) onClickRef.current?.()
     }
 

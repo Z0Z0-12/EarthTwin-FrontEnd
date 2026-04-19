@@ -17,6 +17,7 @@ interface AboutPlantSceneProps {
   cards: AboutBudCard[]
   activeIndex: number | null
   onActiveIndexChange: (index: number | null) => void
+  isMobile?: boolean
 }
 
 type Anchor = [number, number, number]
@@ -40,8 +41,9 @@ const PLANT_ROT_Y = -0.2
 const CAMERA_DEFAULT_Z = 14.2
 const DEFAULT_LOOK_Y_OFFSET = 3.3
 const CARD_FORWARD_BIAS = 0.56
-const ROTATE_DRAG_SENSITIVITY = 0.0058
-const ROTATE_INERTIA_DAMPING = 6.8
+const ROTATE_DRAG_SENSITIVITY_MOUSE = 0.0058
+const ROTATE_DRAG_SENSITIVITY_TOUCH = 0.0105
+const ROTATE_INERTIA_DAMPING = 5.4
 const ROT_AXIS = new Vector3(0, 1, 0)
 
 function clamp(value: number, min: number, max: number): number {
@@ -274,11 +276,13 @@ function CameraRig({
   activeIndex,
   topY,
   rotationRef,
+  isMobile,
 }: {
   anchorsLocal: Anchor[]
   activeIndex: number | null
   topY: number
   rotationRef: React.RefObject<number>
+  isMobile: boolean
 }) {
   const { camera } = useThree()
   const baseLookY = topY * PLANT_SCALE * 0.24 + PLANT_Y + DEFAULT_LOOK_Y_OFFSET
@@ -291,9 +295,13 @@ function CameraRig({
 
     if (activeIndex != null && anchorsLocal[activeIndex]) {
       const world = anchorToWorld(anchorsLocal[activeIndex], rotY)
-      const side = world.x >= 0 ? 1 : -1
       targetLook.current.set(world.x, world.y + 0.1, world.z)
-      targetPos.current.set(world.x + side * 2.2, world.y + 0.4, world.z + 4.8)
+      if (isMobile) {
+        targetPos.current.set(world.x, world.y + 0.32, world.z + 7.6)
+      } else {
+        const side = world.x >= 0 ? 1 : -1
+        targetPos.current.set(world.x + side * 2.2, world.y + 0.4, world.z + 4.8)
+      }
     } else {
       targetLook.current.set(PLANT_X, baseLookY, 0)
       targetPos.current.set(PLANT_X, baseLookY + 0.45, CAMERA_DEFAULT_Z)
@@ -312,10 +320,12 @@ function Plant({
   cards,
   activeIndex,
   onActiveIndexChange,
+  isMobile,
 }: {
   cards: AboutBudCard[]
   activeIndex: number | null
   onActiveIndexChange: (index: number | null) => void
+  isMobile: boolean
 }) {
   const { gl } = useThree()
   const { scene } = useGLTF(alienPlantUrl)
@@ -328,17 +338,20 @@ function Plant({
     active: false,
     lastX: 0,
     lastTime: 0,
+    pointerType: 'mouse' as 'mouse' | 'touch' | 'pen',
   })
 
   useEffect(() => {
     const canvasEl = gl.domElement
     canvasEl.style.cursor = 'grab'
+    canvasEl.style.touchAction = 'none'
 
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0) return
+      if (event.pointerType !== 'touch' && event.button !== 0) return
       dragStateRef.current.active = true
       dragStateRef.current.lastX = event.clientX
       dragStateRef.current.lastTime = performance.now()
+      dragStateRef.current.pointerType = (event.pointerType as 'mouse' | 'touch' | 'pen') ?? 'mouse'
       velocityRef.current = 0
       canvasEl.style.cursor = 'grabbing'
     }
@@ -349,7 +362,11 @@ function Plant({
       const dx = event.clientX - dragStateRef.current.lastX
       const dt = Math.max(1, now - dragStateRef.current.lastTime)
 
-      const deltaRotation = dx * ROTATE_DRAG_SENSITIVITY
+      const sensitivity =
+        dragStateRef.current.pointerType === 'touch'
+          ? ROTATE_DRAG_SENSITIVITY_TOUCH
+          : ROTATE_DRAG_SENSITIVITY_MOUSE
+      const deltaRotation = dx * sensitivity
       targetRotationRef.current += deltaRotation
       velocityRef.current = (deltaRotation / dt) * 16
 
@@ -375,6 +392,7 @@ function Plant({
       window.removeEventListener('pointerup', onPointerUp)
       window.removeEventListener('pointercancel', onPointerUp)
       canvasEl.style.cursor = ''
+      canvasEl.style.touchAction = ''
     }
   }, [gl])
 
@@ -415,7 +433,7 @@ function Plant({
 
           return (
             <group key={card.title} position={[x, y, z]}>
-              {!isHiddenByFocus && (
+              {!isHiddenByFocus && !(isMobile && isActive) && (
                 <Html transform sprite distanceFactor={8.8} center style={{ pointerEvents: 'auto' }}>
                   <motion.div
                     animate={{
@@ -489,7 +507,7 @@ function Plant({
               )}
 
               {/* Invisible click target in 3D space so non-HTML area can still focus. */}
-              {!isHiddenByFocus && (
+              {!isHiddenByFocus && !(isMobile && isActive) && (
                 <mesh
                   position={[0, 0, 0]}
                   onClick={event => {
@@ -502,7 +520,7 @@ function Plant({
                 </mesh>
               )}
 
-              {!isHiddenByFocus && (
+              {!isHiddenByFocus && !(isMobile && isActive) && (
                 <mesh position={[0, hangDistance - 0.05, 0]}>
                   <sphereGeometry args={[0.03, 12, 12]} />
                   <meshBasicMaterial color={isActive ? '#90e0ef' : '#5eaec8'} />
@@ -513,12 +531,12 @@ function Plant({
         })}
       </group>
 
-      <CameraRig anchorsLocal={hangingAnchors} activeIndex={activeIndex} topY={topY} rotationRef={rotationRef} />
+      <CameraRig anchorsLocal={hangingAnchors} activeIndex={activeIndex} topY={topY} rotationRef={rotationRef} isMobile={isMobile} />
     </>
   )
 }
 
-export default function AboutPlantScene({ cards, activeIndex, onActiveIndexChange }: AboutPlantSceneProps) {
+export default function AboutPlantScene({ cards, activeIndex, onActiveIndexChange, isMobile = false }: AboutPlantSceneProps) {
   return (
     <Canvas
       camera={{ position: [0, 1.15, CAMERA_DEFAULT_Z], fov: 50 }}
@@ -532,7 +550,7 @@ export default function AboutPlantScene({ cards, activeIndex, onActiveIndexChang
       <pointLight position={[0, 2.8, 4]} intensity={1.2} color="#7ad7ff" distance={16} />
 
       <Suspense fallback={null}>
-        <Plant cards={cards} activeIndex={activeIndex} onActiveIndexChange={onActiveIndexChange} />
+        <Plant cards={cards} activeIndex={activeIndex} onActiveIndexChange={onActiveIndexChange} isMobile={isMobile} />
       </Suspense>
     </Canvas>
   )

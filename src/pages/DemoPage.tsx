@@ -4,12 +4,14 @@ import { useNavigate } from 'react-router-dom'
 import Navbar from '@/components/layout/Navbar'
 import Stars from '@/components/ui/Stars'
 import SpaceAtmosphere from '@/components/ui/SpaceAtmosphere'
+import { useViewport } from '@/hooks/useViewport'
 
 const VIDEO_SRC = '/demo-video.mp4'
 
 export default function DemoPage() {
   const navigate = useNavigate()
   const videoTitle = useMemo(() => 'Earth Twin Product Demo', [])
+  const { isMobile } = useViewport()
 
   return (
     <div className="relative min-h-screen overflow-hidden" style={{ background: '#000' }}>
@@ -32,10 +34,10 @@ export default function DemoPage() {
           position: 'relative',
           zIndex: 10,
           minHeight: '100vh',
-          paddingTop: '84px',
-          paddingBottom: '28px',
-          paddingLeft: '24px',
-          paddingRight: '24px',
+          paddingTop: isMobile ? '70px' : '84px',
+          paddingBottom: isMobile ? '18px' : '28px',
+          paddingLeft: isMobile ? '10px' : '24px',
+          paddingRight: isMobile ? '10px' : '24px',
           display: 'grid',
           placeItems: 'center',
         }}
@@ -45,11 +47,11 @@ export default function DemoPage() {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.45, ease: 'easeOut' }}
           style={{
-            width: 'min(1080px, calc(100vw - 48px))',
+            width: isMobile ? 'calc(100vw - 20px)' : 'min(1080px, calc(100vw - 48px))',
             pointerEvents: 'auto',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: isMobile ? 'wrap' : 'nowrap' }}>
             <button
               onClick={() => navigate('/')}
               style={{
@@ -107,7 +109,7 @@ export default function DemoPage() {
 
             <div
               style={{
-                aspectRatio: '16 / 9',
+                aspectRatio: isMobile ? '16 / 10' : '16 / 9',
                 background: 'linear-gradient(145deg, rgba(5,28,46,0.95) 0%, rgba(2,12,22,0.95) 100%)',
                 position: 'relative',
               }}

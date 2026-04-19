@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { motion } from 'framer-motion'
 import { useAuth } from '@/auth/AuthProvider'
 import { isSupabaseConfigured } from '@/lib/supabase'
+import { useViewport } from '@/hooks/useViewport'
 
 interface Props {
   initialMode?: 'sign_in' | 'sign_up'
@@ -10,6 +11,7 @@ interface Props {
 
 export default function AuthModal({ initialMode = 'sign_in', onClose }: Props) {
   const { signInWithPassword, signUpWithPassword } = useAuth()
+  const { isMobile } = useViewport()
 
   const [mode,     setMode]     = useState<'sign_in' | 'sign_up'>(initialMode)
   const [email,    setEmail]    = useState('')
@@ -67,8 +69,11 @@ export default function AuthModal({ initialMode = 'sign_in', onClose }: Props) {
         style={{
           background: 'rgba(4,22,38,0.97)',
           border: '1px solid rgba(144,224,239,0.18)',
-          borderRadius: '20px', padding: '36px 32px',
-          width: '360px', boxShadow: '0 32px 96px rgba(0,0,0,0.75)',
+          borderRadius: '20px',
+          padding: isMobile ? '22px 18px' : '36px 32px',
+          width: isMobile ? 'calc(100vw - 24px)' : '360px',
+          maxWidth: '360px',
+          boxShadow: '0 32px 96px rgba(0,0,0,0.75)',
         }}
       >
         <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '6px' }}>

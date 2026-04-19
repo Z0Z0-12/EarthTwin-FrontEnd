@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import Navbar from '@/components/layout/Navbar'
 import Stars from '@/components/ui/Stars'
 import SpaceAtmosphere from '@/components/ui/SpaceAtmosphere'
+import { useViewport } from '@/hooks/useViewport'
 
 const CONTACT_ITEMS = [
   { label: 'Email', value: 'hello@earthtwin.ai' },
@@ -13,6 +14,7 @@ const CONTACT_ITEMS = [
 
 export default function ContactPage() {
   const navigate = useNavigate()
+  const { isMobile } = useViewport()
 
   return (
     <div className="relative min-h-screen overflow-hidden" style={{ background: '#000' }}>
@@ -35,10 +37,10 @@ export default function ContactPage() {
           position: 'relative',
           zIndex: 10,
           minHeight: '100vh',
-          paddingTop: '84px',
-          paddingBottom: '28px',
-          paddingLeft: '24px',
-          paddingRight: '24px',
+          paddingTop: isMobile ? '70px' : '84px',
+          paddingBottom: isMobile ? '18px' : '28px',
+          paddingLeft: isMobile ? '10px' : '24px',
+          paddingRight: isMobile ? '10px' : '24px',
           display: 'grid',
           placeItems: 'center',
         }}
@@ -48,11 +50,11 @@ export default function ContactPage() {
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.45, ease: 'easeOut' }}
           style={{
-            width: 'min(900px, calc(100vw - 48px))',
+            width: isMobile ? 'calc(100vw - 20px)' : 'min(900px, calc(100vw - 48px))',
             pointerEvents: 'auto',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', gap: '12px', flexWrap: isMobile ? 'wrap' : 'nowrap' }}>
             <button
               onClick={() => navigate('/')}
               style={{
@@ -108,14 +110,14 @@ export default function ContactPage() {
               </span>
             </div>
 
-            <div style={{ padding: '16px 18px 18px' }}>
+            <div style={{ padding: isMobile ? '13px 12px 14px' : '16px 18px 18px' }}>
               <div style={{ color: 'rgba(144,224,239,0.62)', fontSize: '0.58rem', letterSpacing: '0.16em', textTransform: 'uppercase', marginBottom: '6px', fontWeight: 700 }}>
                 Earth Twin Team
               </div>
-              <h1 style={{ margin: '0 0 10px', color: '#fff', fontSize: '1.6rem', letterSpacing: '-0.02em' }}>
+              <h1 style={{ margin: '0 0 10px', color: '#fff', fontSize: isMobile ? '1.28rem' : '1.6rem', letterSpacing: '-0.02em' }}>
                 Reach Out
               </h1>
-              <p style={{ margin: '0 0 16px', color: 'rgba(255,255,255,0.64)', fontSize: '0.82rem', lineHeight: 1.65 }}>
+              <p style={{ margin: '0 0 16px', color: 'rgba(255,255,255,0.64)', fontSize: isMobile ? '0.76rem' : '0.82rem', lineHeight: 1.65 }}>
                 For pilot programs, product demos, partnerships, or research collaboration, contact the Earth Twin team and we&apos;ll respond quickly.
               </p>
 

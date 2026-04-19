@@ -18,6 +18,7 @@ import { useAuth } from '@/auth/AuthProvider'
 import { isSupabaseConfigured } from '@/lib/supabase'
 import LocationSearch, { type LocationResult } from '@/components/ui/LocationSearch'
 import { generateReportPDF, type ReportData } from '@/lib/generateReport'
+import { useViewport } from '@/hooks/useViewport'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -718,6 +719,7 @@ function resolveSearchAltitude(type: string, cls: string): number {
 
 export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const { accessToken: authToken, isAuthReady, signInWithPassword, signOut, signUpWithPassword, user: sessionUser } = useAuth()
+  const { isMobile } = useViewport()
   const containerRef = useRef<HTMLDivElement>(null)
   const viewerRef    = useRef<Cesium.Viewer | null>(null)
   const entityMapRef = useRef<Record<string, Cesium.Entity>>({})
@@ -762,6 +764,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [aiLoading,      setAiLoading]      = useState(false)
   const [aiError,        setAiError]        = useState<string | null>(null)
   const [aiAssistantOpen,setAiAssistantOpen] = useState(false)
+  const [mobileWorldPanelOpen, setMobileWorldPanelOpen] = useState(false)
+  const [mobileZonePanelOpen, setMobileZonePanelOpen] = useState(false)
 
   // ── AI Plan Builder state (Flow 1 — RAG + Gemini) ─────────────────────────
   const [planPrompt,       setPlanPrompt]       = useState('')
@@ -793,6 +797,17 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   useEffect(() => {
     if (activeTab === 'ai') setActiveTab('metrics')
   }, [activeTab])
+
+  useEffect(() => {
+    if (!isMobile) {
+      setMobileWorldPanelOpen(false)
+      setMobileZonePanelOpen(false)
+    }
+  }, [isMobile])
+
+  useEffect(() => {
+    if (isMobile && selectedZone) setMobileZonePanelOpen(true)
+  }, [isMobile, selectedZone])
 
   // ── Validate stored auth token on mount ───────────────────────────────────
   useEffect(() => {
@@ -1331,6 +1346,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     setSelectedZone(null); setApplyResult(null); setActiveTab('metrics')
     clearOverlay(); clearInfrastructure(); setBuildResult(null)
     setAiExplanation(null); setAiSuggestions(null); setAiReport(null); setAiQuestion('')
+    if (isMobile) setMobileZonePanelOpen(true)
 
     if (!opts?.noFly) {
       const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
@@ -1351,7 +1367,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     } catch {
       // silently ignore — zone may not exist on backend
     }
-  }, [clearOverlay, clearInfrastructure])
+  }, [clearOverlay, clearInfrastructure, isMobile])
 
   // ── Auth handlers ─────────────────────────────────────────────────────────
   const handleAuthSubmit = async () => {
@@ -2105,16 +2121,21 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   // ── Render ─────────────────────────────────────────────────────────────────
 
   const zone = selectedZone?.zone
-  const AI_PANEL_TOP = 70
-  const AI_PANEL_HEIGHT = 280
+  const TOPBAR_HEIGHT = isMobile ? 108 : 70
+  const AI_PANEL_TOP = isMobile ? 122 : 70
+  const AI_PANEL_HEIGHT = isMobile ? 360 : 280
   const AI_PANEL_GAP = 14
-  const rightPanelTop = aiAssistantOpen
-    ? AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP
-    : 70
-  const rightPanelMaxHeight = aiAssistantOpen
-    ? `calc(100vh - ${AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP + 20}px)`
-    : 'calc(100vh - 100px)'
-  const aiLauncherRight = selectedZone && zone ? 332 : 20
+  const rightPanelTop = isMobile
+    ? TOPBAR_HEIGHT + 8
+    : aiAssistantOpen
+      ? AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP
+      : 70
+  const rightPanelMaxHeight = isMobile
+    ? `calc(100vh - ${TOPBAR_HEIGHT + 18}px)`
+    : aiAssistantOpen
+      ? `calc(100vh - ${AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP + 20}px)`
+      : 'calc(100vh - 100px)'
+  const aiLauncherRight = isMobile ? 12 : selectedZone && zone ? 332 : 20
 
   return (
     <motion.div
@@ -2133,8 +2154,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           transition={{ delay: 0.4, duration: 0.45, ease: 'easeOut' }}
           style={{
             position: 'absolute', top: 0, left: 0, right: 0,
-            display: 'grid', gridTemplateColumns: 'auto 1fr auto', alignItems: 'center', gap: '16px',
-            padding: '14px 24px', pointerEvents: 'auto',
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr auto' : 'auto 1fr auto',
+            alignItems: 'center',
+            gap: isMobile ? '8px' : '16px',
+            padding: isMobile ? '10px 10px' : '14px 24px',
+            pointerEvents: 'auto',
             background: 'linear-gradient(to bottom, rgba(0,0,0,0.65) 0%, transparent 100%)',
           }}
         >
@@ -2144,7 +2169,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               display: 'inline-flex',
               alignItems: 'center',
               gap: '9px',
-              padding: '8px 14px',
+              padding: isMobile ? '7px 10px' : '8px 14px',
               borderRadius: '999px',
               border: '1px solid rgba(144,224,239,0.22)',
               background: 'rgba(6,30,46,0.80)',
@@ -2155,33 +2180,82 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
             title="Home"
           >
             <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#34d399', boxShadow: '0 0 8px #34d399', display: 'inline-block' }} />
-            <span style={{ color: 'rgba(255,255,255,0.80)', fontSize: '0.74rem', fontWeight: 700, letterSpacing: '0.22em', textTransform: 'uppercase' }}>
+            <span style={{ color: 'rgba(255,255,255,0.80)', fontSize: isMobile ? '0.58rem' : '0.74rem', fontWeight: 700, letterSpacing: isMobile ? '0.12em' : '0.22em', textTransform: 'uppercase' }}>
               Earth Twin · Live
             </span>
           </button>
 
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', justifySelf: 'center', minWidth: 0 }}>
-            <LocationSearch onSelect={handleLocationSelect} />
-
-            {world && (
-              <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem', letterSpacing: '0.10em', textTransform: 'uppercase' }}>
-                {world.zones.length} zones · {world.current_year}
-              </span>
+          <div style={{ display: 'flex', gap: isMobile ? '8px' : '10px', flexDirection: isMobile ? 'column' : 'row', alignItems: isMobile ? 'stretch' : 'center', justifySelf: 'center', minWidth: 0, gridColumn: isMobile ? '1 / -1' : 'auto' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+              <LocationSearch onSelect={handleLocationSelect} inputWidth={isMobile ? '100%' : 210} />
+              {!isMobile && world && (
+                <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem', letterSpacing: '0.10em', textTransform: 'uppercase', whiteSpace: 'nowrap' }}>
+                  {world.zones.length} zones · {world.current_year}
+                </span>
+              )}
+            </div>
+            {isMobile && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  onClick={() => setMobileWorldPanelOpen(v => !v)}
+                  style={{
+                    ...btnStyle,
+                    fontSize: '0.52rem',
+                    padding: '5px 8px',
+                    borderColor: mobileWorldPanelOpen ? 'rgba(144,224,239,0.42)' : 'rgba(144,224,239,0.20)',
+                    color: mobileWorldPanelOpen ? 'rgba(144,224,239,0.90)' : 'rgba(144,224,239,0.70)',
+                  }}
+                >
+                  Zones
+                </button>
+                <button
+                  onClick={() => setMobileZonePanelOpen(v => !v)}
+                  disabled={!selectedZone}
+                  style={{
+                    ...btnStyle,
+                    fontSize: '0.52rem',
+                    padding: '5px 8px',
+                    opacity: selectedZone ? 1 : 0.45,
+                    cursor: selectedZone ? 'pointer' : 'default',
+                    borderColor: mobileZonePanelOpen ? 'rgba(144,224,239,0.42)' : 'rgba(144,224,239,0.20)',
+                    color: mobileZonePanelOpen ? 'rgba(144,224,239,0.90)' : 'rgba(144,224,239,0.70)',
+                  }}
+                >
+                  Details
+                </button>
+                {world && (
+                  <span style={{ color: 'rgba(144,224,239,0.58)', fontSize: '0.52rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginLeft: 'auto' }}>
+                    {world.current_year}
+                  </span>
+                )}
+              </div>
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', justifySelf: 'end' }}>
+          <div
+            style={{
+              display: 'flex',
+              gap: '8px',
+              alignItems: 'center',
+              justifySelf: 'end',
+              gridColumn: isMobile ? '2' : 'auto',
+              gridRow: isMobile ? '1' : 'auto',
+              alignSelf: isMobile ? 'start' : 'center',
+            }}
+          >
             {(authUser || sessionUser) ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {emailHandle(authUser?.email ?? sessionUser?.email)}
-                </span>
-                <button onClick={handleSignOut} style={{ ...btnStyle, fontSize: '0.58rem', padding: '5px 11px', color: 'rgba(248,113,113,0.70)', borderColor: 'rgba(248,113,113,0.22)' }}>
+                {!isMobile && (
+                  <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {emailHandle(authUser?.email ?? sessionUser?.email)}
+                  </span>
+                )}
+                <button onClick={handleSignOut} style={{ ...btnStyle, fontSize: isMobile ? '0.52rem' : '0.58rem', padding: isMobile ? '4px 8px' : '5px 11px', color: 'rgba(248,113,113,0.70)', borderColor: 'rgba(248,113,113,0.22)' }}>
                   Sign Out
                 </button>
               </div>
             ) : (
-              <button onClick={() => setShowSignIn(true)} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', background: 'rgba(52,211,153,0.08)', borderColor: 'rgba(52,211,153,0.28)', color: 'rgba(52,211,153,0.80)', opacity: isAuthReady ? 1 : 0.7 }}>
+              <button onClick={() => setShowSignIn(true)} style={{ ...btnStyle, fontSize: isMobile ? '0.54rem' : '0.60rem', padding: isMobile ? '5px 10px' : '6px 14px', background: 'rgba(52,211,153,0.08)', borderColor: 'rgba(52,211,153,0.28)', color: 'rgba(52,211,153,0.80)', opacity: isAuthReady ? 1 : 0.7 }}>
                 {isAuthReady ? 'Sign In' : 'Auth…'}
               </button>
             )}
@@ -2189,10 +2263,18 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         </motion.div>
 
         {/* ── Left panel ──────────────────────────────────────────────────── */}
+        {(!isMobile || mobileWorldPanelOpen) && (
         <motion.div
           initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
           transition={{ delay: 0.55, duration: 0.50, ease: 'easeOut' }}
-          style={{ position: 'absolute', top: '70px', left: '20px', width: '240px', pointerEvents: 'auto' }}
+          style={{
+            position: 'absolute',
+            top: isMobile ? `${TOPBAR_HEIGHT + 8}px` : '70px',
+            left: isMobile ? '8px' : '20px',
+            width: isMobile ? 'calc(100vw - 16px)' : '240px',
+            pointerEvents: 'auto',
+            zIndex: isMobile ? 11 : 'auto',
+          }}
         >
           <GlassPanel style={{ padding: '16px', marginBottom: '12px' }}>
             <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '12px' }}>Global State</div>
@@ -2208,13 +2290,16 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           </GlassPanel>
 
           {world && (
-            <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: 'calc(100vh - 260px)', overflowY: 'auto' }}>
+            <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: isMobile ? `calc(100vh - ${TOPBAR_HEIGHT + 140}px)` : 'calc(100vh - 260px)', overflowY: 'auto' }}>
               <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '8px' }}>Zones</div>
 
               {world.zones.map(z => (
                 <button
                   key={z.zone_id}
-                  onClick={() => handleZoneSelect(z.zone_id)}
+                  onClick={() => {
+                    handleZoneSelect(z.zone_id)
+                    if (isMobile) setMobileWorldPanelOpen(false)
+                  }}
                   style={{
                     display: 'block', width: '100%', textAlign: 'left',
                     background: zone?.zone_id === z.zone_id ? 'rgba(144,224,239,0.10)' : 'transparent',
@@ -2234,10 +2319,11 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
             </GlassPanel>
           )}
         </motion.div>
+        )}
 
         {/* ── Right panel ─────────────────────────────────────────────────── */}
         <AnimatePresence>
-          {selectedZone && zone && (
+          {selectedZone && zone && (!isMobile || mobileZonePanelOpen) && (
             <motion.div
               key={zone.zone_id}
               initial={{ opacity: 0, x: 28 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 28 }}
@@ -2245,10 +2331,11 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               style={{
                 position: 'absolute',
                 top: `${rightPanelTop}px`,
-                right: '20px',
-                width: '300px',
+                right: isMobile ? '8px' : '20px',
+                width: isMobile ? 'calc(100vw - 16px)' : '300px',
                 pointerEvents: 'auto',
                 transition: 'top 0.22s ease',
+                zIndex: isMobile ? 11 : 'auto',
               }}
             >
               <GlassPanel style={{ padding: '0', marginBottom: '10px', maxHeight: rightPanelMaxHeight, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -2279,6 +2366,20 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                     </div>
                     <RiskBadge level={zone.risk_level} />
                   </div>
+                  {isMobile && (
+                    <div style={{ marginBottom: '10px', display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        onClick={() => setMobileZonePanelOpen(false)}
+                        style={{
+                          ...btnStyle,
+                          fontSize: '0.52rem',
+                          padding: '4px 8px',
+                        }}
+                      >
+                        Close
+                      </button>
+                    </div>
+                  )}
 
                   {selectedZone.risk_summary && (
                     <p style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.62rem', lineHeight: 1.55, marginBottom: '12px' }}>
@@ -2341,7 +2442,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
                       {/* Type grid */}
                       <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.57rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '8px' }}>Construction Type</div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '5px', marginBottom: '14px', opacity: drawPhase === 'placing' ? 0.45 : 1, pointerEvents: drawPhase === 'placing' ? 'none' : 'auto' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: isMobile ? 'repeat(2, 1fr)' : 'repeat(4, 1fr)', gap: '5px', marginBottom: '14px', opacity: drawPhase === 'placing' ? 0.45 : 1, pointerEvents: drawPhase === 'placing' ? 'none' : 'auto' }}>
                         {CONSTRUCTION_TYPES.map(ct => (
                           <button key={ct.id} onClick={() => {
                             setActiveBuildType(ct.id)
@@ -2788,7 +2889,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         <div
           style={{
             position: 'absolute',
-            top: `${AI_PANEL_TOP}px`,
+            top: isMobile ? '50px' : `${AI_PANEL_TOP}px`,
             right: `${aiLauncherRight}px`,
             zIndex: 12,
             pointerEvents: 'auto',
@@ -2796,13 +2897,22 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           }}
         >
           <button
-            onClick={() => setAiAssistantOpen(v => !v)}
+            onClick={() => {
+              setAiAssistantOpen(prev => {
+                const next = !prev
+                if (isMobile && next) {
+                  setMobileWorldPanelOpen(false)
+                  setMobileZonePanelOpen(false)
+                }
+                return next
+              })
+            }}
             style={{
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              width: '44px',
-              height: '44px',
+              width: isMobile ? '40px' : '44px',
+              height: isMobile ? '40px' : '44px',
               padding: 0,
               borderRadius: '999px',
               background: aiAssistantOpen
@@ -2810,7 +2920,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 : 'rgba(6, 30, 46, 0.88)',
               border: `1px solid ${aiAssistantOpen ? 'rgba(167,139,250,0.45)' : 'rgba(167,139,250,0.25)'}`,
               color: aiAssistantOpen ? 'rgba(196,181,253,0.95)' : 'rgba(196,181,253,0.82)',
-              fontSize: '0.66rem',
+              fontSize: isMobile ? '0.60rem' : '0.66rem',
               fontWeight: 800,
               letterSpacing: '0.06em',
               cursor: 'pointer',
@@ -2836,9 +2946,9 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               style={{
                 position: 'absolute',
                 top: `${AI_PANEL_TOP}px`,
-                right: '20px',
-                width: '300px',
-                height: `${AI_PANEL_HEIGHT}px`,
+                right: isMobile ? '8px' : '20px',
+                width: isMobile ? 'calc(100vw - 16px)' : '300px',
+                height: isMobile ? 'min(56vh, 420px)' : `${AI_PANEL_HEIGHT}px`,
                 pointerEvents: 'auto',
                 zIndex: 12,
               }}
@@ -3048,12 +3158,24 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               animate={{ opacity: 1, y: 0,  scale: 1.00 }}
               exit={{    opacity: 0, y: 14, scale: 0.96 }}
               transition={{ duration: 0.30, ease: [0.25, 0.46, 0.45, 0.94] }}
-              style={{ position: 'absolute', bottom: '44px', left: '50%', transform: 'translateX(-50%)', pointerEvents: 'auto', zIndex: 10 }}
+              style={{
+                position: 'absolute',
+                bottom: isMobile ? '14px' : '44px',
+                left: isMobile ? '8px' : '50%',
+                right: isMobile ? '8px' : undefined,
+                transform: isMobile ? undefined : 'translateX(-50%)',
+                pointerEvents: 'auto',
+                zIndex: 10,
+              }}
             >
               <div style={{
                 background: 'rgba(4,16,28,0.90)', backdropFilter: 'blur(26px)', WebkitBackdropFilter: 'blur(26px)',
                 border: '1px solid rgba(251,191,36,0.40)', borderRadius: '18px',
-                padding: '14px 22px', display: 'flex', alignItems: 'center', gap: '20px',
+                padding: isMobile ? '10px 12px' : '14px 22px',
+                display: 'flex',
+                flexDirection: isMobile ? 'column' : 'row',
+                alignItems: isMobile ? 'stretch' : 'center',
+                gap: isMobile ? '10px' : '20px',
                 boxShadow: '0 10px 50px rgba(0,0,0,0.65), 0 0 28px rgba(251,191,36,0.10)',
               }}>
                 {/* Label + tool */}
@@ -3084,7 +3206,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 </div>
 
                 {/* Resolve preview (brief) */}
-                {resolveResult && (
+                {resolveResult && !isMobile && (
                   <div style={{ padding: '5px 10px', background: 'rgba(251,191,36,0.10)', border: '1px solid rgba(251,191,36,0.25)', borderRadius: '8px' }}>
                     {resolveResult.derived_length_m    != null && <div style={{ color: 'rgba(255,255,255,0.75)', fontSize: '0.58rem' }}>{(resolveResult.derived_length_m / 1000).toFixed(2)} km</div>}
                     {resolveResult.derived_area_sq_m   != null && <div style={{ color: 'rgba(255,255,255,0.75)', fontSize: '0.58rem' }}>{(resolveResult.derived_area_sq_m / 10000).toFixed(1)} ha</div>}
@@ -3093,7 +3215,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 )}
 
                 {/* Controls */}
-                <div style={{ display: 'flex', gap: '7px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: '7px', alignItems: 'center', justifyContent: isMobile ? 'space-between' : 'flex-start' }}>
                   {/* Undo last point */}
                   <button onClick={undoLastPoint} disabled={drawPoints.length === 0} title="Undo last point" style={{
                     padding: '7px 11px', borderRadius: '8px', cursor: drawPoints.length === 0 ? 'default' : 'pointer',
@@ -3142,7 +3264,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
         <motion.div
           initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 1.0, duration: 0.5 }}
-          style={{ position: 'absolute', bottom: '16px', left: '50%', transform: 'translateX(-50%)', color: 'rgba(144,224,239,0.18)', fontSize: '0.55rem', letterSpacing: '0.16em', textTransform: 'uppercase', whiteSpace: 'nowrap' }}
+          style={{ position: 'absolute', bottom: '16px', left: '50%', transform: 'translateX(-50%)', color: 'rgba(144,224,239,0.18)', fontSize: '0.55rem', letterSpacing: '0.16em', textTransform: 'uppercase', whiteSpace: 'nowrap', display: isMobile ? 'none' : 'block' }}
         >
           Earth Twin · CesiumJS · Bing Imagery · OSM Buildings
         </motion.div>
@@ -3158,7 +3280,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               <motion.div
                 initial={{ opacity: 0, scale: 0.94, y: 18 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.94 }}
                 transition={{ duration: 0.28, ease: [0.25, 0.46, 0.45, 0.94] }}
-                style={{ background: 'rgba(4,22,38,0.96)', border: '1px solid rgba(144,224,239,0.18)', borderRadius: '18px', padding: '32px 28px', width: '340px', boxShadow: '0 24px 80px rgba(0,0,0,0.70)' }}
+                style={{ background: 'rgba(4,22,38,0.96)', border: '1px solid rgba(144,224,239,0.18)', borderRadius: '18px', padding: isMobile ? '20px 16px' : '32px 28px', width: isMobile ? 'calc(100vw - 24px)' : '340px', maxWidth: '340px', boxShadow: '0 24px 80px rgba(0,0,0,0.70)' }}
               >
                 <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '6px' }}>Earth Twin</div>
                 <h2 style={{ color: '#fff', fontSize: '1.25rem', fontWeight: 800, letterSpacing: '-0.02em', margin: '0 0 6px' }}>{authMode === 'sign_in' ? 'Sign In' : 'Create Account'}</h2>

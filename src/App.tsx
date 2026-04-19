@@ -7,6 +7,7 @@ import Stars from '@/components/ui/Stars'
 import SpaceAtmosphere from '@/components/ui/SpaceAtmosphere'
 import SectionTimeline from '@/components/ui/SectionTimeline'
 import SectionPage from '@/pages/SectionPage'
+import { useViewport } from '@/hooks/useViewport'
 
 type Phase = 'scene' | 'transitioning' | 'page'
 
@@ -46,11 +47,12 @@ const waitForRotation = (
 
 export default function App() {
   const navigate = useNavigate()
+  const { width, isMobile } = useViewport()
 
   // ── Scroll-driven Earth position ──────────────────────────────────────────
   const scrollProg = useMotionValue(0)
   const spring     = useSpring(scrollProg, { stiffness: 55, damping: 22, mass: 1 })
-  const earthX     = useTransform(spring, v => -v * window.innerWidth * 0.25)
+  const earthX     = useTransform(spring, v => (isMobile ? 0 : -v * width * 0.25))
 
   // ── Camera zoom + CSS scale ────────────────────────────────────────────────
   const cameraZ  = useMotionValue(3.8)
@@ -188,6 +190,8 @@ export default function App() {
 
   const inScene = phase === 'scene'
   const earthHoverActive = isReady && inScene && isEarthHovered
+  const earthSize = isMobile ? Math.max(320, Math.min(width * 0.9, 520)) : 700
+  const navHeight = isMobile ? 56 : 64
   const handleTimelineNavigate = (dest: string) => {
     if (dest === 'about') {
       navigate('/about')
@@ -218,7 +222,7 @@ export default function App() {
       <div
         className="absolute flex items-center justify-center"
         style={{
-          top: '64px', left: 0, right: 0, bottom: 0,
+          top: `${navHeight}px`, left: 0, right: 0, bottom: 0,
           zIndex: inScene ? 6 : 25,
         }}
       >
@@ -229,8 +233,8 @@ export default function App() {
           }}
           onHoverEnd={() => setIsEarthHovered(false)}
           style={{
-            width:   '700px',
-            height:  '700px',
+            width:   `${earthSize}px`,
+            height:  `${earthSize}px`,
             position: 'relative',
             cursor:  isReady && inScene ? 'grab' : 'default',
             pointerEvents: isReady ? 'auto' : 'none',
@@ -263,7 +267,49 @@ export default function App() {
       <SpaceAtmosphere />
 
       {/* Timeline — only in scene phase */}
-      {inScene && <SectionTimeline progress={spring} onNavigate={handleTimelineNavigate} />}
+      {inScene && !isMobile && <SectionTimeline progress={spring} onNavigate={handleTimelineNavigate} />}
+      {inScene && isMobile && (
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35, ease: 'easeOut' }}
+          style={{
+            position: 'absolute',
+            left: '12px',
+            right: '12px',
+            bottom: '14px',
+            zIndex: 12,
+            display: 'grid',
+            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+            gap: '8px',
+            pointerEvents: 'auto',
+          }}
+        >
+          {[
+            { key: 'about', label: 'About' },
+            { key: 'demo', label: 'Demo' },
+            { key: 'contact', label: 'Contact' },
+          ].map(item => (
+            <button
+              key={item.key}
+              onClick={() => handleTimelineNavigate(item.key)}
+              style={{
+                borderRadius: '12px',
+                border: '1px solid rgba(144,224,239,0.26)',
+                background: 'rgba(4,24,40,0.74)',
+                color: 'rgba(255,255,255,0.88)',
+                fontSize: '0.70rem',
+                letterSpacing: '0.10em',
+                textTransform: 'uppercase',
+                fontWeight: 700,
+                padding: '11px 8px',
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </motion.div>
+      )}
 
       {/* Cinematic vignette — softly deepens as camera dives in */}
       <motion.div

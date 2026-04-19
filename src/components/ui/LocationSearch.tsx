@@ -11,6 +11,7 @@ export interface LocationResult {
 
 interface Props {
   onSelect: (result: LocationResult) => void
+  inputWidth?: number | string
 }
 
 interface NominatimHit {
@@ -35,7 +36,7 @@ function placeIcon(type: string, cls: string): string {
   return '📍'
 }
 
-export default function LocationSearch({ onSelect }: Props) {
+export default function LocationSearch({ onSelect, inputWidth = 210 }: Props) {
   const [query,   setQuery]   = useState('')
   const [results, setResults] = useState<(LocationResult & { cls: string })[]>([])
   const [loading, setLoading] = useState(false)
@@ -120,7 +121,7 @@ export default function LocationSearch({ onSelect }: Props) {
           border:       `1px solid ${focused ? 'rgba(144,224,239,0.45)' : 'rgba(144,224,239,0.22)'}`,
           borderRadius: '8px',
           padding:      '6px 11px',
-          width:        '210px',
+          width:        typeof inputWidth === 'number' ? `${inputWidth}px` : inputWidth,
           transition:   'border-color 0.18s, background 0.18s, box-shadow 0.18s',
           boxShadow:    focused ? '0 0 0 3px rgba(144,224,239,0.08)' : 'none',
           cursor:       'text',
@@ -178,10 +179,13 @@ export default function LocationSearch({ onSelect }: Props) {
       {showDrop && dropPos && createPortal(
         <div
           style={{
+            // Keep dropdown on-screen on narrow viewports.
+            // Width still tracks the input while respecting a minimum for readability.
+            // Left position is clamped to avoid right overflow.
+            width:      Math.min(window.innerWidth - 12, Math.max(dropPos.width, 280)),
             position:   'fixed',
             top:        dropPos.top,
-            left:       dropPos.left,
-            width:      Math.max(dropPos.width, 280),
+            left:       Math.max(6, Math.min(dropPos.left, window.innerWidth - Math.min(window.innerWidth - 12, Math.max(dropPos.width, 280)) - 6)),
             background: 'rgba(4,14,26,0.97)',
             backdropFilter: 'blur(28px)',
             WebkitBackdropFilter: 'blur(28px)',
