@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
 import {
-  getWorld, getZone, applyAction, resetWorld,
+  getWorld, getZone, resetWorld,
   explainZone, suggestImprovements, generateSimulationReport,
   generateProjectReport, getAuthMe, getMyProjects, saveMyProject,
   type WorldState, type ZoneDetailResponse,
