@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence, useMotionValue, useSpring, useTransform, animate } from 'framer-motion'
 import Navbar from '@/components/layout/Navbar'
 import EarthScene from '@/components/scene/EarthScene'
@@ -7,7 +8,6 @@ import WaterTexture from '@/components/ui/WaterTexture'
 import WaterSurface from '@/components/ui/WaterSurface'
 import SectionTimeline from '@/components/ui/SectionTimeline'
 import SectionPage from '@/pages/SectionPage'
-import DashboardPage from '@/pages/DashboardPage'
 
 type Phase = 'scene' | 'transitioning' | 'page'
 
@@ -47,6 +47,8 @@ const waitForRotation = (
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function App() {
+  const navigate = useNavigate()
+
   // ── Scroll-driven Earth position ──────────────────────────────────────────
   const scrollProg = useMotionValue(0)
   const spring     = useSpring(scrollProg, { stiffness: 55, damping: 22, mass: 1 })
@@ -104,8 +106,13 @@ export default function App() {
       })(),
     ])
 
-    setPhase('page')
-    animate(bloomOpacity, 0, { duration: 0.60, ease: 'easeOut' })
+    // Navigate to /dashboard URL — bloom is at full opacity so the route change is hidden
+    navigate('/dashboard')
+    setPhase('scene')
+    animate(bloomOpacity, 0, { duration: 0 })
+    animate(earthOpacity, 1, { duration: 0 })
+    animate(zoomVal, 1, { duration: 0 })
+    animate(cameraZ, 3.8, { duration: 0 })
   }
 
   // ── Navigate: zoom in + bloom fade → page ────────────────────────────────
@@ -239,10 +246,7 @@ export default function App() {
 
       {/* Destination page — z:30, revealed as bloom dissolves */}
       <AnimatePresence>
-        {phase === 'page' && destination === 'dashboard' && (
-          <DashboardPage key="dashboard" onBack={handleBack} />
-        )}
-        {phase === 'page' && destination !== 'dashboard' && (
+        {phase === 'page' && (
           <SectionPage key={destination} section={destination} onBack={handleBack} />
         )}
       </AnimatePresence>
