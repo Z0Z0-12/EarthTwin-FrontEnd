@@ -379,7 +379,16 @@ async function post<T>(path: string, body: unknown): Promise<T> {
     headers: { 'Content-Type': 'application/json' },
     body:    JSON.stringify(body),
   })
-  if (!res.ok) throw new Error(`POST ${path} → ${res.status}`)
+  if (!res.ok) {
+    let detail = ''
+    try {
+      const err = await res.json()
+      if (typeof err.detail === 'string') detail = err.detail
+      else if (Array.isArray(err.detail)) detail = err.detail.map((d: { msg?: string }) => d.msg ?? '').join(', ')
+      else if (typeof err.message === 'string') detail = err.message
+    } catch { /* non-JSON body */ }
+    throw new Error(detail || `POST ${path} → ${res.status}`)
+  }
   return res.json()
 }
 
