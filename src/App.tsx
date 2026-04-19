@@ -13,8 +13,7 @@ type Phase = 'scene' | 'transitioning' | 'page'
 // ── Geographic target rotations (radians) ────────────────────────────────────
 const REGION_ROTATIONS: Record<string, number> = {
   about:    2.6,    // Americas
-  services: -1.7,   // Europe / Africa
-  work:     0.4,    // South & Central Asia
+  demo:     -1.7,   // Europe / Africa
   contact:  -3.0,   // Middle East / Atlantic
 }
 
@@ -73,6 +72,7 @@ export default function App() {
   const [destination, setDestination] = useState('')
   const phaseRef                      = useRef<Phase>('scene')
   useEffect(() => { phaseRef.current = phase }, [phase])
+  const [isEarthHovered, setIsEarthHovered] = useState(false)
 
   // ── Page-ready gate — blocks navigation until intro animation finishes ────
   const [isReady, setIsReady] = useState(false)
@@ -99,7 +99,7 @@ export default function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // ── Dashboard: double-click globe → zoom in → dashboard ─────────────────
+  // ── Dashboard: single-click globe → zoom in → dashboard ─────────────────
   const handleDashboard = async () => {
     if (!isReady || phaseRef.current !== 'scene') return
     setDestination('dashboard')
@@ -187,6 +187,22 @@ export default function App() {
   }
 
   const inScene = phase === 'scene'
+  const earthHoverActive = isReady && inScene && isEarthHovered
+  const handleTimelineNavigate = (dest: string) => {
+    if (dest === 'about') {
+      navigate('/about')
+      return
+    }
+    if (dest === 'demo') {
+      navigate('/demo')
+      return
+    }
+    if (dest === 'contact') {
+      navigate('/contact')
+      return
+    }
+    void handleNavigate(dest)
+  }
 
   return (
     <div
@@ -207,30 +223,47 @@ export default function App() {
         }}
       >
         <motion.div
+          onHoverStart={() => {
+            if (!isReady || !inScene) return
+            setIsEarthHovered(true)
+          }}
+          onHoverEnd={() => setIsEarthHovered(false)}
           style={{
             width:   '700px',
             height:  '700px',
+            position: 'relative',
             cursor:  isReady && inScene ? 'grab' : 'default',
             pointerEvents: isReady ? 'auto' : 'none',
             x:       earthX,
             scale:   zoomVal,
             opacity: earthOpacity,
+            filter: earthHoverActive
+              ? 'brightness(1.10) saturate(1.08) drop-shadow(0 0 22px rgba(72,202,228,0.40)) drop-shadow(0 0 44px rgba(72,202,228,0.20))'
+              : 'brightness(1) saturate(1) drop-shadow(0 0 0 rgba(72,202,228,0))',
           }}
+          animate={{ y: earthHoverActive ? -12 : 0 }}
+          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         >
-          <EarthScene
-            rotRef={earthRotRef}
-            targetRotation={earthTargetRot}
-            cameraZ={cameraZ}
-            controlsEnabled={inScene}
-            onDoubleClick={handleDashboard}
-          />
+          <motion.div
+            style={{ width: '100%', height: '100%' }}
+            animate={{ scale: earthHoverActive ? 1.06 : 1 }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <EarthScene
+              rotRef={earthRotRef}
+              targetRotation={earthTargetRot}
+              cameraZ={cameraZ}
+              controlsEnabled={inScene}
+              onSingleClick={handleDashboard}
+            />
+          </motion.div>
         </motion.div>
       </div>
 
       <SpaceAtmosphere />
 
       {/* Timeline — only in scene phase */}
-      {inScene && <SectionTimeline progress={spring} onNavigate={handleNavigate} />}
+      {inScene && <SectionTimeline progress={spring} onNavigate={handleTimelineNavigate} />}
 
       {/* Cinematic vignette — softly deepens as camera dives in */}
       <motion.div

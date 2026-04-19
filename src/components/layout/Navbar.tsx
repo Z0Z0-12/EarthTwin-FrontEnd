@@ -3,6 +3,12 @@ import { AnimatePresence } from 'framer-motion'
 import { useAuth } from '@/auth/AuthProvider'
 import AuthModal from '@/components/ui/AuthModal'
 
+function emailHandle(email?: string | null): string {
+  if (!email) return ''
+  const [handle] = email.split('@')
+  return handle || email
+}
+
 export default function Navbar() {
   const { user, signOut } = useAuth()
   const [modal, setModal] = useState<'sign_in' | 'sign_up' | null>(null)
@@ -22,15 +28,15 @@ export default function Navbar() {
         <a
           href="/"
           style={{
-            color: '#ffffff',
+            color: 'rgba(255,255,255,0.80)',
             fontWeight: 700,
-            fontSize: '1.1rem',
-            letterSpacing: '-0.02em',
+            fontSize: '0.82rem',
+            letterSpacing: '0.22em',
+            textTransform: 'uppercase',
             textDecoration: 'none',
-            textShadow: '0 0 20px rgba(144,224,239,0.5)',
           }}
         >
-          FORGE
+          Earth Twin
         </a>
 
         {/* Auth area */}
@@ -38,7 +44,7 @@ export default function Navbar() {
           {user ? (
             <>
               <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.80rem', maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {user.email}
+                {emailHandle(user.email)}
               </span>
               <button
                 onClick={() => signOut()}

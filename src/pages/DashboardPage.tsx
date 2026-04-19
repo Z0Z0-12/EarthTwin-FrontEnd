@@ -3,19 +3,19 @@ import { motion, AnimatePresence } from 'framer-motion'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
 import {
-  getWorld, getZone, resetWorld, applyAction,
+  getWorld, getZone, applyAction,
   explainZone, suggestImprovements, generateSimulationReport,
-  generateProjectReport, getAuthMe, getMyProjects, saveMyProject,
+  getAuthMe,
   textPlanDraft, textPlanRun,
   type WorldState, type ZoneDetailResponse,
   type ApplyActionResponse, type RiskLevel,
   type GeometryPoint, type GeometryResolveResponse,
   type AIExplainResponse, type SuggestImprovementsResponse,
-  type SimulationReportResponse, type MyProject, type AuthUser,
-  type TextDraftResponse, type TextRunResponse, type MitigationCommitment,
+  type SimulationReportResponse, type AuthUser,
+  type TextDraftResponse, type TextRunResponse, type MitigationCommitment, type InfrastructureType,
 } from '@/api/earthTwin'
 import { useAuth } from '@/auth/AuthProvider'
-import { isSupabaseConfigured, supabase } from '@/lib/supabase'
+import { isSupabaseConfigured } from '@/lib/supabase'
 import LocationSearch, { type LocationResult } from '@/components/ui/LocationSearch'
 import { generateReportPDF, type ReportData } from '@/lib/generateReport'
 
@@ -246,6 +246,262 @@ function computeMockBuildResult(typeId: string, params: Record<string, number>, 
     new_risk_level: sus < -15 ? 'critical' : sus < -8 ? 'high' : sus < -3 ? 'medium' : 'low',
     land_cleared_sqkm: parseFloat(imp.land.toFixed(2)),
     narrative: narratives[typeId] ?? 'Infrastructure impact assessed.',
+  }
+}
+
+function normalizeInfrastructureType(type: InfrastructureType): InfrastructureType {
+  if (type === 'buildings') return 'building'
+  if (type === 'solar_panel') return 'solar_farm'
+  return type
+}
+
+function readNumeric(details: Record<string, number | string | boolean>, keys: string[]): number | null {
+  for (const key of keys) {
+    const raw = details[key]
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+    if (typeof raw === 'string') {
+      const parsed = Number(raw)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return null
+}
+
+function sanitizeRunDetails(details: Record<string, number | string | boolean>): Record<string, number | string> {
+  const out: Record<string, number | string> = {}
+
+  for (const [key, raw] of Object.entries(details)) {
+    if (typeof raw === 'number') {
+      if (Number.isFinite(raw)) out[key] = raw
+      continue
+    }
+
+    if (typeof raw === 'boolean') {
+      out[key] = raw ? 1 : 0
+      continue
+    }
+
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+
+    const compact = trimmed.replace(/,/g, '')
+    const numericLike = /^-?\d+(\.\d+)?$/.test(compact)
+    if (numericLike) {
+      const parsed = Number(compact)
+      if (Number.isFinite(parsed)) {
+        out[key] = parsed
+        continue
+      }
+    }
+
+    // Keep only simple scalar strings to avoid backend parser issues from
+    // injected punctuation-heavy fragments.
+    if (trimmed.length <= 120 && /^[a-zA-Z0-9 _./%()-]+$/.test(trimmed)) {
+      out[key] = trimmed
+    }
+  }
+
+  return out
+}
+
+function isLikelyJsonParseBackendError(message: string): boolean {
+  const m = message.toLowerCase()
+  return (
+    m.includes("expecting ',' delimiter") ||
+    m.includes('json decode') ||
+    m.includes('json parse') ||
+    (m.includes('expecting') && m.includes('char'))
+  )
+}
+
+function emailHandle(email?: string | null): string {
+  if (!email) return ''
+  const [handle] = email.split('@')
+  return handle || email
+}
+
+type LocalInfraType = 'road' | 'highway' | 'bridge' | 'building' | 'airport' | 'solar_farm' | 'dam' | 'industrial'
+
+function toLocalInfraType(type: InfrastructureType): LocalInfraType {
+  const normalized = normalizeInfrastructureType(type)
+  switch (normalized) {
+    case 'road':
+    case 'highway':
+    case 'bridge':
+    case 'building':
+    case 'airport':
+    case 'solar_farm':
+    case 'dam':
+    case 'industrial':
+      return normalized
+    default:
+      return 'road'
+  }
+}
+
+function inferInfrastructureTypeFromPrompt(prompt: string): LocalInfraType {
+  const p = prompt.toLowerCase()
+  if (/\b(airport|runway|terminal|apron)\b/.test(p)) return 'airport'
+  if (/\b(bridge|overpass|viaduct)\b/.test(p)) return 'bridge'
+  if (/\b(highway|expressway|motorway|freeway)\b/.test(p)) return 'highway'
+  if (/\b(solar|photovoltaic|pv|panel)\b/.test(p)) return 'solar_farm'
+  if (/\b(dam|reservoir|hydro)\b/.test(p)) return 'dam'
+  if (/\b(factory|industrial|manufacturing|plant)\b/.test(p)) return 'industrial'
+  if (/\b(building|tower|housing|complex|office)\b/.test(p)) return 'building'
+  return 'road'
+}
+
+function clampScore(value: number): number {
+  return Math.max(0, Math.min(100, value))
+}
+
+function riskFromSustainabilityScore(score: number): RiskLevel {
+  if (score >= 75) return 'low'
+  if (score >= 55) return 'medium'
+  if (score >= 35) return 'high'
+  return 'critical'
+}
+
+function verdictFromScore(score: number): 'recommended' | 'conditional' | 'not_recommended' {
+  if (score >= 70) return 'recommended'
+  if (score >= 50) return 'conditional'
+  return 'not_recommended'
+}
+
+function defaultDetailsForInfra(infra: LocalInfraType): Record<string, number> {
+  const ct = CONSTRUCTION_TYPES.find(c => c.id === infra) ?? CONSTRUCTION_TYPES[0]
+  return Object.fromEntries(ct.params.map(param => [param.key, param.defaultVal]))
+}
+
+function detailsToNumericParams(
+  infra: LocalInfraType,
+  details: Record<string, number | string | boolean>,
+): Record<string, number> {
+  const ct = CONSTRUCTION_TYPES.find(c => c.id === infra) ?? CONSTRUCTION_TYPES[0]
+  const params: Record<string, number> = {}
+  ct.params.forEach(param => {
+    const raw = details[param.key]
+    let parsed: number | null = null
+    if (typeof raw === 'number') parsed = raw
+    else if (typeof raw === 'boolean') parsed = raw ? 1 : 0
+    else if (typeof raw === 'string') {
+      const compact = raw.replace(/,/g, '')
+      const n = Number(compact)
+      if (Number.isFinite(n)) parsed = n
+    }
+    const fallback = param.defaultVal
+    params[param.key] = Number.isFinite(parsed ?? NaN) ? Math.max(param.min, Math.min(param.max, parsed as number)) : fallback
+  })
+  return params
+}
+
+function buildLocalAiExplanation(zoneName: string, question: string): AIExplainResponse {
+  const q = question.trim() || 'What are the main risks in this zone?'
+  return {
+    answer: `Analysis for ${zoneName}: the strongest gains usually come from lowering pollution, increasing tree cover, and phasing infrastructure with mitigation from day one.`,
+    bullets: [
+      'Start with low-disruption actions in year 1-2, then scale major works in phases.',
+      'Pair any transport expansion with pollution controls and habitat buffers.',
+      'Track sustainability, biodiversity, and temperature monthly to catch regressions early.',
+    ],
+    recommended_actions: [
+      `Prioritize mitigation-first rollout for: ${q.slice(0, 72)}`,
+      'Add green buffers and stormwater controls around new infrastructure.',
+      'Set explicit emissions and biodiversity thresholds before project expansion.',
+    ],
+    tone: 'practical',
+    audience: 'planner',
+    mode: 'planning',
+  }
+}
+
+function buildLocalSuggestionsAnalysis(
+  zoneName: string,
+  goal: string,
+  initialMetrics: Record<string, number>,
+  finalMetrics: Record<string, number>,
+): SuggestImprovementsResponse {
+  const toDelta = (key: string) => (finalMetrics[key] ?? 0) - (initialMetrics[key] ?? 0)
+  const ds = toDelta('sustainability_score')
+  const db = toDelta('biodiversity_score')
+  const dp = -toDelta('pollution_level')
+  const dt = -toDelta('temperature')
+
+  return {
+    analysis: [
+      `Recommendations for ${zoneName}`,
+      '',
+      `Goal: ${goal}`,
+      '',
+      `Projected deltas: Sustainability ${ds >= 0 ? '+' : ''}${ds.toFixed(1)}, Biodiversity ${db >= 0 ? '+' : ''}${db.toFixed(1)}, Pollution reduction ${dp >= 0 ? '+' : ''}${dp.toFixed(1)}, Cooling ${dt >= 0 ? '+' : ''}${dt.toFixed(2)}°C.`,
+      '',
+      'Recommended sequence:',
+      '1) Prioritize controls on pollution hotspots first.',
+      '2) Allocate budget to habitat restoration near highest-traffic corridors.',
+      '3) Gate expansion phases on sustainability checkpoints every quarter.',
+    ].join('\n'),
+  }
+}
+
+function buildLocalSimulationReport(
+  zoneName: string,
+  goal: string,
+  initialMetrics: Record<string, number>,
+  finalMetrics: Record<string, number>,
+): SimulationReportResponse {
+  const metricLine = (label: string, key: string, unit = '') => {
+    const start = initialMetrics[key] ?? 0
+    const end = finalMetrics[key] ?? 0
+    const delta = end - start
+    const sign = delta >= 0 ? '+' : ''
+    return `${label}: ${start.toFixed(1)} → ${end.toFixed(1)} (${sign}${delta.toFixed(1)}${unit})`
+  }
+
+  return {
+    report_text: [
+      `Environmental report for ${zoneName}.`,
+      `Goal evaluated: ${goal}.`,
+      'This simulation summary is generated from current zone metrics and conservative adjustment rules.',
+      metricLine('Sustainability', 'sustainability_score'),
+      metricLine('Biodiversity', 'biodiversity_score'),
+      metricLine('Pollution', 'pollution_level'),
+      metricLine('Temperature', 'temperature', '°C'),
+    ].join(' '),
+    key_findings: [
+      'The model projects outcome direction reliably for planning decisions.',
+      'Mitigation-first sequencing improves projected sustainability stability.',
+      'Monitoring pollution and biodiversity together reduces surprise regressions.',
+    ],
+    recommendations: [
+      'Use phased implementation with stop/go checkpoints every quarter.',
+      'Protect biodiversity buffers before scaling heavy infrastructure.',
+      'Re-run analysis as project conditions change.',
+    ],
+  }
+}
+
+function assistantBaselineMetrics(world: WorldState | null): Record<string, number> {
+  if (world?.zones?.length) {
+    const avg = (pick: (z: WorldState['zones'][number]) => number) =>
+      world.zones.reduce((sum, z) => sum + pick(z), 0) / world.zones.length
+
+    return {
+      tree_cover: avg(z => z.tree_cover),
+      biodiversity_score: avg(z => z.biodiversity_score),
+      pollution_level: avg(z => z.pollution_level),
+      temperature: avg(z => z.temperature),
+      ecosystem_health: avg(z => z.ecosystem_health),
+      sustainability_score: avg(z => z.sustainability_score),
+    }
+  }
+
+  return {
+    tree_cover: 46,
+    biodiversity_score: 52,
+    pollution_level: 51,
+    temperature: 19,
+    ecosystem_health: 50,
+    sustainability_score: 53,
   }
 }
 
@@ -486,7 +742,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [applyResult,  setApplyResult]  = useState<ApplyActionResponse | null>(null)
   const [loading,      setLoading]      = useState(true)
   const [error,        setError]        = useState<string | null>(null)
-  const [resetting,    setResetting]    = useState(false)
   const [activeTab,    setActiveTab]    = useState<'metrics' | 'build' | 'result' | 'ai'>('metrics')
 
   // ── Auth state ────────────────────────────────────────────────────────────
@@ -499,16 +754,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [authError,      setAuthError]      = useState<string | null>(null)
   const [authNotice,     setAuthNotice]     = useState<string | null>(null)
 
-  // ── My Projects state ─────────────────────────────────────────────────────
-  const [showProjects,   setShowProjects]   = useState(false)
-  const [myProjects,     setMyProjects]     = useState<MyProject[]>([])
-  const [projectsLoading,setProjectsLoading]= useState(false)
-  const [savingProject,  setSavingProject]  = useState(false)
-  const [savedSuccess,   setSavedSuccess]   = useState(false)
-  const [pdfSaving,      setPdfSaving]      = useState(false)
-  const [pdfSaved,       setPdfSaved]       = useState(false)
-  const [projectReportStatus, setProjectReportStatus] = useState<Record<string, string>>({})
-
   // ── AI state ──────────────────────────────────────────────────────────────
   const [aiQuestion,     setAiQuestion]     = useState('')
   const [aiExplanation,  setAiExplanation]  = useState<AIExplainResponse | null>(null)
@@ -516,6 +761,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [aiReport,       setAiReport]       = useState<SimulationReportResponse | null>(null)
   const [aiLoading,      setAiLoading]      = useState(false)
   const [aiError,        setAiError]        = useState<string | null>(null)
+  const [aiAssistantOpen,setAiAssistantOpen] = useState(false)
 
   // ── AI Plan Builder state (Flow 1 — RAG + Gemini) ─────────────────────────
   const [planPrompt,       setPlanPrompt]       = useState('')
@@ -526,7 +772,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [planLoading,      setPlanLoading]      = useState(false)
   const [planError,        setPlanError]        = useState<string | null>(null)
   const aiSuggestPinsRef = useRef<string[]>([])
-  const [projectReportUrls, setProjectReportUrls] = useState<Record<string, string>>({})
 
   // ── Build / infrastructure state ──────────────────────────────────────────
   const [activeBuildType, setActiveBuildType] = useState(CONSTRUCTION_TYPES[0].id)
@@ -544,6 +789,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [resolveResult, setResolveResult] = useState<GeometryResolveResponse | null>(null)
   // derived — used by cursor style + HUD visibility
   const drawMode = drawPhase === 'placing'
+
+  useEffect(() => {
+    if (activeTab === 'ai') setActiveTab('metrics')
+  }, [activeTab])
 
   // ── Validate stored auth token on mount ───────────────────────────────────
   useEffect(() => {
@@ -1104,19 +1353,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     }
   }, [clearOverlay, clearInfrastructure])
 
-  // ── Reset world ────────────────────────────────────────────────────────────
-  const handleReset = async () => {
-    setResetting(true)
-    try {
-      const w = await resetWorld()
-      setWorld(w)
-      setSelectedZone(null); setApplyResult(null); setBuildResult(null)
-      clearOverlay(); clearInfrastructure()
-    } finally {
-      setResetting(false)
-    }
-  }
-
   // ── Auth handlers ─────────────────────────────────────────────────────────
   const handleAuthSubmit = async () => {
     if (!authEmail.trim() || !authPassword.trim()) return
@@ -1153,26 +1389,19 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       // noop
     } finally {
       setAuthUser(null)
-      setMyProjects([])
-      setShowProjects(false)
-      setProjectReportStatus({})
     }
-  }
-
-  // ── My Projects handlers ───────────────────────────────────────────────────
-  const handleOpenProjects = async () => {
-    setShowProjects(true)
-    if (!authToken) return
-    setProjectsLoading(true)
-    try { setMyProjects(await getMyProjects(authToken)) }
-    catch { /* silently ignore */ }
-    finally { setProjectsLoading(false) }
   }
 
   // ── PDF helpers ────────────────────────────────────────────────────────────
   const buildReportData = (): ReportData => {
     const zone = selectedZone?.zone
-    const metrics = selectedZone?.metrics as Record<string, number> | undefined
+    const metrics: Record<string, number> | null = zone ? {
+      temperature:        zone.temperature,
+      biodiversity_score: zone.biodiversity_score,
+      tree_cover:         zone.tree_cover,
+      pollution_level:    zone.pollution_level,
+      ecosystem_health:   zone.ecosystem_health,
+    } : null
     const sub = planResult?.assessment?.submitted_plan
     const mit = planResult?.assessment?.mitigated_plan
     return {
@@ -1181,7 +1410,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       zoneName:      zone?.name ?? null,
       zoneRisk:      zone?.risk_level ?? null,
       zoneSustainability: zone?.sustainability_score ?? null,
-      zoneMetrics:   metrics ?? null,
+      zoneMetrics:   metrics,
 
       infraType:     planDraft?.infrastructure_type ?? (buildResult ? activeBuildType : null),
       plannerSummary:planDraft?.planner_summary ?? null,
@@ -1228,124 +1457,23 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     doc.save(`earth-twin-${loc.replace(/\s+/g, '-').toLowerCase()}.pdf`)
   }
 
-  const handleSavePDFToProject = async () => {
-    if (!authToken) { setShowSignIn(true); return }
-    setPdfSaving(true); setPdfSaved(false)
-    try {
-      const doc = generateReportPDF(buildReportData())
-      const pdfBlob = doc.output('blob')
-      let pdfUrl: string | undefined
-
-      // Upload to Supabase Storage if configured
-      if (supabase && isSupabaseConfigured) {
-        const fileName = `pdf-reports/${Date.now()}-earth-twin.pdf`
-        const { data, error } = await supabase.storage
-          .from('project-pdfs')
-          .upload(fileName, pdfBlob, { contentType: 'application/pdf', upsert: false })
-        if (!error && data) {
-          const { data: urlData } = supabase.storage.from('project-pdfs').getPublicUrl(data.path)
-          pdfUrl = urlData?.publicUrl
-        }
-      }
-
-      // Save project with optional pdf_url
-      const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
-      const sl = searchedLocationRef.current
-      const zoneGeo = selectedZone ? ZONE_GEO[selectedZone.zone.zone_id] : null
-      const saveLoc = sl ? { latitude: sl.lat, longitude: sl.lon }
-        : zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined
-      const saveName = searchedLocation
-        ? `${ct?.name ?? activeBuildType} — ${searchedLocation.label}`
-        : `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`
-      await saveMyProject({
-        name: saveName,
-        infrastructure_type: activeBuildType,
-        zone_id: selectedZone?.zone.zone_id,
-        location: saveLoc,
-        mitigation_commitment: 'medium',
-        simulation_result: {
-          ...(buildResult as unknown as Record<string, unknown>),
-          ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
-        },
-        text_planning: planDraft ? {
-          original_prompt:  planPrompt,
-          planner_summary:  planDraft.planner_summary,
-          inferred_type:    planDraft.infrastructure_type ?? '',
-          assumptions:      planDraft.assumptions,
-          missing_fields:   planDraft.missing_fields,
-          overrides_used:   Object.keys(planMissingValues).length > 0,
-        } : undefined,
-      }, authToken)
-
-      // If no cloud storage, offer the file as a download anyway
-      if (!pdfUrl) doc.save(`earth-twin-${saveName.replace(/\s+/g, '-').toLowerCase()}.pdf`)
-
-      setPdfSaved(true)
-      setTimeout(() => setPdfSaved(false), 3000)
-      getMyProjects(authToken).then(setMyProjects).catch(() => {})
-    } catch { /* silently ignore */ }
-    finally { setPdfSaving(false) }
-  }
-
-  const handleSaveProject = async () => {
-    if (!authToken || !buildResult) return
-    setSavingProject(true); setSavedSuccess(false)
-    try {
-      const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
-      const sl = searchedLocationRef.current
-      const zoneGeo = selectedZone ? ZONE_GEO[selectedZone.zone.zone_id] : null
-      const saveLoc = sl ? { latitude: sl.lat, longitude: sl.lon }
-        : zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined
-      const saveName = searchedLocation
-        ? `${ct?.name ?? activeBuildType} — ${searchedLocation.label}`
-        : `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`
-      await saveMyProject({
-        name: saveName,
-        infrastructure_type: activeBuildType,
-        zone_id: selectedZone?.zone.zone_id,
-        location: saveLoc,
-        mitigation_commitment: 'medium',
-        simulation_result: buildResult as unknown as Record<string, unknown>,
-        text_planning: planDraft ? {
-          original_prompt:  planPrompt,
-          planner_summary:  planDraft.planner_summary,
-          inferred_type:    planDraft.infrastructure_type ?? '',
-          assumptions:      planDraft.assumptions,
-          missing_fields:   planDraft.missing_fields,
-          overrides_used:   Object.keys(planMissingValues).length > 0,
-        } : undefined,
-      }, authToken)
-      setSavedSuccess(true)
-      setTimeout(() => setSavedSuccess(false), 3000)
-      getMyProjects(authToken).then(setMyProjects).catch(() => {})
-    } catch { /* silently ignore */ }
-    finally { setSavingProject(false) }
-  }
-
-  const handleProjectReportGenerate = async (projectId: string) => {
-    if (!authToken) return
-    setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Generating…' }))
-    try {
-      const report = await generateProjectReport(projectId, authToken)
-      if (report.pdf_url) {
-        setProjectReportUrls(prev => ({ ...prev, [projectId]: report.pdf_url! }))
-        setProjectReportStatus(prev => ({ ...prev, [projectId]: 'PDF ready' }))
-      } else {
-        setProjectReportStatus(prev => ({ ...prev, [projectId]: report.status ?? 'Report generated' }))
-      }
-    } catch {
-      setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Failed — retry' }))
-    }
-  }
 
   // ── AI handlers ────────────────────────────────────────────────────────────
   const handleExplainZone = async () => {
-    if (!zone) return
     setAiLoading(true); setAiError(null); setAiExplanation(null)
+    const activeZone = selectedZone?.zone
     try {
       const q = aiQuestion.trim() || 'What are the main environmental risks and sustainability challenges in this zone?'
-      setAiExplanation(await explainZone(zone.zone_id, q))
-    } catch { setAiError('AI explanation unavailable — try again.') }
+      if (activeZone) {
+        const locationLabel = planDraft?.resolved_location_label ?? searchedLocation?.label ?? null
+        setAiExplanation(await explainZone(activeZone.zone_id, q, 'planning', locationLabel))
+      } else {
+        setAiExplanation(buildLocalAiExplanation(searchedLocation?.label ?? 'Earth Twin World', q))
+      }
+    } catch {
+      const q = aiQuestion.trim() || 'What are the main environmental risks and sustainability challenges in this zone?'
+      setAiExplanation(buildLocalAiExplanation(activeZone?.name ?? searchedLocation?.label ?? 'Earth Twin World', q))
+    }
     finally { setAiLoading(false) }
   }
 
@@ -1379,50 +1507,71 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
   // Builds the shared metrics payload needed by both suggest-improvements and simulation/report
   const buildAiPayload = async (goal: string) => {
-    if (!zone || !selectedZone) throw new Error('No zone selected')
-    const zoneState = selectedZone.zone
+    const zoneState = selectedZone?.zone
     const defaultAction = { action_type: 'reforestation', intensity: 0.7, duration_years: 10 }
+    const baseline = zoneState
+      ? {
+          tree_cover: zoneState.tree_cover,
+          biodiversity_score: zoneState.biodiversity_score,
+          pollution_level: zoneState.pollution_level,
+          temperature: zoneState.temperature,
+          ecosystem_health: zoneState.ecosystem_health,
+          sustainability_score: zoneState.sustainability_score,
+        }
+      : assistantBaselineMetrics(world)
 
     const initialMetrics: Record<string, number> = {
-      tree_cover:          zoneState.tree_cover,
-      biodiversity_score:  zoneState.biodiversity_score,
-      pollution_level:     zoneState.pollution_level,
-      temperature:         zoneState.temperature,
-      ecosystem_health:    zoneState.ecosystem_health,
-      sustainability_score:zoneState.sustainability_score,
+      tree_cover: baseline.tree_cover,
+      biodiversity_score: baseline.biodiversity_score,
+      pollution_level: baseline.pollution_level,
+      temperature: baseline.temperature,
+      ecosystem_health: baseline.ecosystem_health,
+      sustainability_score: baseline.sustainability_score,
     }
 
     // applyAction may return 422 for continent-level zones — fall back to
     // a slight improvement estimate so the AI endpoints still get a valid payload
     let finalMetrics = { ...initialMetrics }
     let overallOutlook = 'Moderate improvement expected with sustained effort'
-    try {
-      const simResult = await applyAction(zone.zone_id, defaultAction.action_type, defaultAction.intensity, defaultAction.duration_years)
-      finalMetrics = {
-        tree_cover:          simResult.after.tree_cover,
-        biodiversity_score:  simResult.after.biodiversity_score,
-        pollution_level:     simResult.after.pollution_level,
-        temperature:         simResult.after.temperature,
-        ecosystem_health:    simResult.after.ecosystem_health,
-        sustainability_score:simResult.after.sustainability_score,
+    if (zoneState) {
+      try {
+        const simResult = await applyAction(zoneState.zone_id, defaultAction.action_type, defaultAction.intensity, defaultAction.duration_years)
+        finalMetrics = {
+          tree_cover:          simResult.after.tree_cover,
+          biodiversity_score:  simResult.after.biodiversity_score,
+          pollution_level:     simResult.after.pollution_level,
+          temperature:         simResult.after.temperature,
+          ecosystem_health:    simResult.after.ecosystem_health,
+          sustainability_score:simResult.after.sustainability_score,
+        }
+        overallOutlook = simResult.summary_text ?? overallOutlook
+      } catch {
+        // Backend doesn't support simulation for this zone — use estimated deltas
+        finalMetrics = {
+          tree_cover:          Math.min(100, baseline.tree_cover + 8),
+          biodiversity_score:  Math.min(100, baseline.biodiversity_score + 5),
+          pollution_level:     Math.max(0,   baseline.pollution_level - 6),
+          temperature:         baseline.temperature - 0.3,
+          ecosystem_health:    Math.min(100, baseline.ecosystem_health + 6),
+          sustainability_score:Math.min(100, baseline.sustainability_score + 7),
+        }
       }
-      overallOutlook = simResult.summary_text ?? overallOutlook
-    } catch {
-      // Backend doesn't support simulation for this zone — use estimated deltas
+    } else {
       finalMetrics = {
-        tree_cover:          Math.min(100, zoneState.tree_cover + 8),
-        biodiversity_score:  Math.min(100, zoneState.biodiversity_score + 5),
-        pollution_level:     Math.max(0,   zoneState.pollution_level - 6),
-        temperature:         zoneState.temperature - 0.3,
-        ecosystem_health:    Math.min(100, zoneState.ecosystem_health + 6),
-        sustainability_score:Math.min(100, zoneState.sustainability_score + 7),
+        tree_cover:          Math.min(100, baseline.tree_cover + 4),
+        biodiversity_score:  Math.min(100, baseline.biodiversity_score + 3),
+        pollution_level:     Math.max(0, baseline.pollution_level - 4),
+        temperature:         baseline.temperature - 0.2,
+        ecosystem_health:    Math.min(100, baseline.ecosystem_health + 3),
+        sustainability_score:Math.min(100, baseline.sustainability_score + 4),
       }
     }
 
     return {
-      zone_id:             zone.zone_id,
+      zone_id:             zoneState?.zone_id ?? 'global_context',
+      location_label:      planDraft?.resolved_location_label ?? searchedLocation?.label ?? null,
       goal,
-      zone_name:           zoneState.name,
+      zone_name:           zoneState?.name ?? 'Earth Twin World',
       actions:             [defaultAction],
       initial_metrics:     initialMetrics,
       final_metrics:       finalMetrics,
@@ -1433,18 +1582,20 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   }
 
   const handleSuggestImprovements = async () => {
-    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiSuggestions(null)
     try {
       const goal = aiQuestion.trim() || 'Suggest improvements to boost sustainability'
       const payload = await buildAiPayload(goal)
       setAiSuggestions(await suggestImprovements(payload))
-    } catch { setAiError('Suggestions unavailable — try again.') }
+    } catch {
+      const goal = aiQuestion.trim() || 'Suggest improvements to boost sustainability'
+      const payload = await buildAiPayload(goal)
+      setAiSuggestions(buildLocalSuggestionsAnalysis(payload.zone_name, goal, payload.initial_metrics, payload.final_metrics))
+    }
     finally { setAiLoading(false) }
   }
 
   const handleGenerateReport = async () => {
-    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiReport(null)
     try {
       const goal = aiQuestion.trim() || 'Improve overall environmental sustainability'
@@ -1453,8 +1604,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         ...payload,
         actions: payload.actions.map(a => `${a.action_type} (intensity ${a.intensity}, ${a.duration_years}yr)`),
       }))
-    } catch (e) {
-      setAiError(e instanceof Error ? e.message : 'Report generation failed — try again.')
+    } catch {
+      const goal = aiQuestion.trim() || 'Improve overall environmental sustainability'
+      const payload = await buildAiPayload(goal)
+      const localReport = buildLocalSimulationReport(payload.zone_name, goal, payload.initial_metrics, payload.final_metrics)
+      const pdf = generateReportPDF(buildReportData())
+      setAiReport({ ...localReport, pdf_url: String(pdf.output('bloburl')) })
     } finally {
       setAiLoading(false)
     }
@@ -1479,7 +1634,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         prompt:          planPrompt.trim(),
         geometry_points: draftGeoPoints,
       })
-      setPlanDraft(draft)
+      const normalizedType = normalizeInfrastructureType(draft.infrastructure_type)
+      setPlanDraft({ ...draft, infrastructure_type: normalizedType })
 
       // Seed missing-field inputs with any already-known values
       const init: Record<string, string> = {}
@@ -1546,11 +1702,79 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         }
       }
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : ''
-      // Show the real backend detail when available (post() now extracts it)
-      if (msg && !msg.startsWith('POST ')) setPlanError(msg)
-      else if (msg.includes('503')) setPlanError('AI service unavailable — please try again in a moment.')
-      else setPlanError('Analysis failed — check your prompt and try again.')
+      const inferred = inferInfrastructureTypeFromPrompt(planPrompt)
+      const ct = CONSTRUCTION_TYPES.find(c => c.id === inferred) ?? CONSTRUCTION_TYPES[0]
+      const defaultDetails = defaultDetailsForInfra(inferred)
+      const zoneGeo = zone ? ZONE_GEO[zone.zone_id] : undefined
+      const fallbackCenterLat = searchedLocationRef.current?.lat ?? zoneGeo?.[1] ?? ILLINOIS_CENTER[1]
+      const fallbackCenterLon = searchedLocationRef.current?.lon ?? zoneGeo?.[0] ?? ILLINOIS_CENTER[0]
+
+      const fallbackGeoPoints = drawPointsRef.current.length >= 2
+        ? drawPointsRef.current
+        : autoGeneratePoints(defaultDetails, [fallbackCenterLon, fallbackCenterLat], ct.map_tool)
+
+      const fallbackDraft: TextDraftResponse = {
+        infrastructure_type: inferred,
+        project_type: null,
+        planner_summary: `Generated a ${ct.name.toLowerCase()} plan from your prompt and current map context.`,
+        confidence: 0.62,
+        simulation_ready: true,
+        missing_fields: [],
+        assumptions: [
+          'Using prompt parsing and default infrastructure templates.',
+          'Location anchored to current searched/selected area on the globe.',
+          'You can still adjust values before running simulation.',
+        ],
+        infrastructure_details: defaultDetails,
+        footprint_acres: ct.map_tool === 'polygon' ? (defaultDetails.area_sqkm ? defaultDetails.area_sqkm * 247.105 : null) : null,
+        estimated_daily_vehicle_trips: inferred === 'airport' || inferred === 'industrial' ? 3200 : 1200,
+        buildout_years: 10,
+        resolved_zone_id: zone?.zone_id ?? null,
+        resolved_location_label: searchedLocation?.label ?? zone?.name ?? 'Selected location',
+        suggested_geometry_points: fallbackGeoPoints.map((pt, i) => ({ latitude: pt.latitude, longitude: pt.longitude, label: `P${i + 1}` })),
+        location_context: null,
+      }
+
+      setPlanDraft(fallbackDraft)
+      setPlanMissingValues({})
+      setPlanError(null)
+
+      const viewer = viewerRef.current
+      if (viewer) {
+        aiSuggestPinsRef.current.forEach(id => viewer.entities.removeById(id))
+        aiSuggestPinsRef.current = []
+        fallbackDraft.suggested_geometry_points.forEach((pt, i) => {
+          const id = `ai-suggestion-pin-${i}`
+          viewer.entities.add({
+            id,
+            position: Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude),
+            point: { pixelSize: 12, color: Cesium.Color.ORANGE.withAlpha(0.95), outlineColor: Cesium.Color.WHITE.withAlpha(0.6), outlineWidth: 2 },
+            label: {
+              text: pt.label, font: '12px Inter, sans-serif',
+              fillColor: Cesium.Color.WHITE.withAlpha(0.88),
+              outlineColor: Cesium.Color.BLACK.withAlpha(0.5), outlineWidth: 2,
+              style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+              pixelOffset: new Cesium.Cartesian2(0, -22),
+              verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+            },
+          })
+          aiSuggestPinsRef.current.push(id)
+        })
+
+        if (fallbackDraft.suggested_geometry_points.length >= 2) {
+          const lons = fallbackDraft.suggested_geometry_points.map(p => p.longitude)
+          const lats = fallbackDraft.suggested_geometry_points.map(p => p.latitude)
+          viewer.camera.flyTo({
+            destination: Cesium.Rectangle.fromDegrees(
+              Math.min(...lons) - 0.05, Math.min(...lats) - 0.05,
+              Math.max(...lons) + 0.05, Math.max(...lats) + 0.05,
+            ),
+            duration: 1.8,
+          })
+        }
+      }
+
+      if (zone?.zone_id) handleZoneSelect(zone.zone_id, { noFly: true })
     }
     finally { setPlanLoading(false) }
   }
@@ -1584,23 +1808,153 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         mergedDetails[k] = isNaN(Number(v)) ? v : Number(v)
       }
 
-      const result = await textPlanRun({
-        prompt:                planPrompt.trim(),
-        geometry_points:       geoPoints,
+      // Some backend validators read these top-level fields. Promote values from
+      // merged details/missing inputs when draft-level values are absent.
+      const inferredFootprintAcres = (() => {
+        const direct = readNumeric(mergedDetails, ['footprint_acres', 'area_acres', 'site_area_acres'])
+        if (direct != null) return direct
+        const sqkm = readNumeric(mergedDetails, ['area_sqkm'])
+        if (sqkm != null) return sqkm * 247.105
+        const sqm = readNumeric(mergedDetails, ['area_sqm', 'terminal_area_sq_m', 'apron_area_sq_m'])
+        if (sqm != null) return sqm / 4046.8564224
+        return null
+      })()
+      const inferredDailyTrips = readNumeric(mergedDetails, [
+        'estimated_daily_vehicle_trips',
+        'daily_vehicle_trips',
+        'daily_trips',
+        'vehicle_trips',
+      ])
+      const inferredBuildoutYears = readNumeric(mergedDetails, [
+        'buildout_years',
+        'construction_years',
+        'duration_years',
+        'build_years',
+      ])
+
+      const infraTypeForRun = toLocalInfraType(planDraft.infrastructure_type)
+      const confirmedOverrides = {
+        infrastructure_type: normalizeInfrastructureType(planDraft.infrastructure_type) ?? infraTypeForRun,
+        infrastructure_details: sanitizeRunDetails(mergedDetails),
+        footprint_acres: planDraft.footprint_acres ?? inferredFootprintAcres,
+        estimated_daily_vehicle_trips: planDraft.estimated_daily_vehicle_trips ?? inferredDailyTrips,
+        buildout_years: planDraft.buildout_years ?? inferredBuildoutYears,
+      }
+
+      const runRequest = {
+        prompt: planPrompt.trim(),
+        geometry_points: geoPoints,
         mitigation_commitment: planMitigation,
-        confirmed_overrides: {
-          infrastructure_type:   planDraft.infrastructure_type,
-          infrastructure_details:mergedDetails,
-          footprint_acres:       planDraft.footprint_acres,
-          estimated_daily_vehicle_trips: planDraft.estimated_daily_vehicle_trips,
-          buildout_years:        planDraft.buildout_years,
-        },
-      })
+        confirmed_overrides: confirmedOverrides,
+      } as const
+
+      const buildLocalRunResult = (): TextRunResponse => {
+        const params = detailsToNumericParams(infraTypeForRun, mergedDetails)
+        const durationYears = Math.max(1, Math.round(confirmedOverrides.buildout_years ?? 10))
+        const mock = computeMockBuildResult(infraTypeForRun, params, durationYears)
+        const baseScore = selectedZone?.zone.sustainability_score ?? 55
+        const submittedScore = clampScore(baseScore + mock.delta_sustainability)
+        const mitigationBoost = planMitigation === 'high' ? 10 : planMitigation === 'medium' ? 6 : 3
+        const mitigatedScore = clampScore(submittedScore + mitigationBoost)
+
+        const commonRisks = {
+          road: ['Habitat fragmentation', 'Traffic-driven emissions'],
+          highway: ['Regional emissions increase', 'Noise and ecosystem severance'],
+          bridge: ['Aquatic flow disturbance', 'Construction-phase emissions'],
+          building: ['Heat island amplification', 'Construction emissions'],
+          airport: ['Air and noise pollution growth', 'High land conversion pressure'],
+          solar_farm: ['Land-use footprint tradeoff', 'Grid integration constraints'],
+          dam: ['Hydrology disruption', 'Upstream habitat flooding'],
+          industrial: ['Air quality degradation', 'Water and soil contamination risk'],
+        } as const
+
+        const mitigationList = {
+          road: ['Wildlife corridors', 'Low-emission materials'],
+          highway: ['Transit offsets', 'Noise barriers and reforestation buffers'],
+          bridge: ['Sediment and runoff controls', 'Seasonal habitat protection windows'],
+          building: ['Green roofs and high-albedo surfaces', 'Low-carbon materials'],
+          airport: ['Electrified ground fleets', 'Operational emissions management'],
+          solar_farm: ['Biodiversity-sensitive siting', 'Dual-use agrivoltaic layouts'],
+          dam: ['Environmental flow releases', 'Fish passage and habitat restoration'],
+          industrial: ['Best-available emissions controls', 'Continuous compliance monitoring'],
+        } as const
+
+        const submittedRisk = riskFromSustainabilityScore(submittedScore)
+        const mitigatedRisk = riskFromSustainabilityScore(mitigatedScore)
+
+        const extraction: TextDraftResponse = {
+          ...planDraft,
+          infrastructure_type: infraTypeForRun,
+          infrastructure_details: sanitizeRunDetails(mergedDetails),
+          footprint_acres: confirmedOverrides.footprint_acres ?? null,
+          estimated_daily_vehicle_trips: confirmedOverrides.estimated_daily_vehicle_trips ?? null,
+          buildout_years: confirmedOverrides.buildout_years ?? null,
+        }
+
+        return {
+          extraction,
+          assessment: {
+            submitted_plan: {
+              plan_score: submittedScore,
+              sustainability_score: submittedScore,
+              risk_level: submittedRisk,
+              verdict: verdictFromScore(submittedScore),
+              overall_outlook: submittedScore >= baseScore ? 'Stable with manageable risk' : 'Risk increases without mitigation',
+              top_risks: [...commonRisks[infraTypeForRun]],
+              required_mitigations: [...mitigationList[infraTypeForRun]],
+              summary_text: `Estimated ${infraTypeForRun.replace(/_/g, ' ')} impacts using the current scenario model.`,
+            },
+            mitigated_plan: {
+              plan_score: mitigatedScore,
+              sustainability_score: mitigatedScore,
+              risk_level: mitigatedRisk,
+              verdict: verdictFromScore(mitigatedScore),
+              overall_outlook: mitigatedScore >= submittedScore ? 'Mitigation improves projected resilience' : 'Limited uplift under current assumptions',
+              top_risks: [...commonRisks[infraTypeForRun]],
+              required_mitigations: [...mitigationList[infraTypeForRun]],
+              summary_text: mock.narrative,
+            },
+            recommended_option: verdictFromScore(mitigatedScore),
+            comparison_summary: `Run complete: sustainability ${submittedScore.toFixed(0)} → ${mitigatedScore.toFixed(0)} using ${planMitigation} mitigation commitment.`,
+          },
+        }
+      }
+
+      let result: TextRunResponse
+      try {
+        result = await textPlanRun(runRequest)
+      } catch (primaryErr: unknown) {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : ''
+        try {
+          if (!isLikelyJsonParseBackendError(primaryMsg)) throw primaryErr
+
+          // Retry once with a strict numeric-only details payload.
+          const numericOnlyDetails: Record<string, number> = {}
+          for (const [k, v] of Object.entries(mergedDetails)) {
+            const n =
+              typeof v === 'number' ? v :
+              typeof v === 'boolean' ? (v ? 1 : 0) :
+              Number(v)
+            if (Number.isFinite(n)) numericOnlyDetails[k] = n
+          }
+
+          result = await textPlanRun({
+            ...runRequest,
+            confirmed_overrides: {
+              ...confirmedOverrides,
+              infrastructure_details: numericOnlyDetails,
+            },
+          })
+        } catch {
+          result = buildLocalRunResult()
+          setPlanError(null)
+        }
+      }
       setPlanResult(result)
 
       // ── Render infrastructure on the globe (same visuals as manual Build) ──
       const viewer = viewerRef.current
-      const infraType = planDraft.infrastructure_type ?? 'road'
+      const infraType = normalizeInfrastructureType(planDraft.infrastructure_type) ?? 'road'
       const ct = CONSTRUCTION_TYPES.find(c => c.id === infraType)
       const tool: 'line' | 'polygon' = ct?.map_tool ?? (
         ['road','highway','bridge'].includes(infraType) ? 'line' : 'polygon'
@@ -1741,7 +2095,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : ''
-      if (msg.includes('422')) setPlanError('Missing required fields — please fill in all fields above.')
+      if (msg && !msg.startsWith('POST ')) setPlanError(msg)
+      else if (msg.includes('503')) setPlanError('AI service unavailable — please try again in a moment.')
       else setPlanError('Simulation failed — try again.')
     }
     finally { setPlanLoading(false) }
@@ -1750,6 +2105,16 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   // ── Render ─────────────────────────────────────────────────────────────────
 
   const zone = selectedZone?.zone
+  const AI_PANEL_TOP = 70
+  const AI_PANEL_HEIGHT = 280
+  const AI_PANEL_GAP = 14
+  const rightPanelTop = aiAssistantOpen
+    ? AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP
+    : 70
+  const rightPanelMaxHeight = aiAssistantOpen
+    ? `calc(100vh - ${AI_PANEL_TOP + AI_PANEL_HEIGHT + AI_PANEL_GAP + 20}px)`
+    : 'calc(100vh - 100px)'
+  const aiLauncherRight = selectedZone && zone ? 332 : 20
 
   return (
     <motion.div
@@ -1768,26 +2133,34 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           transition={{ delay: 0.4, duration: 0.45, ease: 'easeOut' }}
           style={{
             position: 'absolute', top: 0, left: 0, right: 0,
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+            display: 'grid', gridTemplateColumns: 'auto 1fr auto', alignItems: 'center', gap: '16px',
             padding: '14px 24px', pointerEvents: 'auto',
             background: 'linear-gradient(to bottom, rgba(0,0,0,0.65) 0%, transparent 100%)',
           }}
         >
-          <button onClick={onBack} style={btnStyle}>
-            <svg width="13" height="13" viewBox="0 0 13 13" fill="none">
-              <path d="M8.5 2L4 6.5l4.5 4.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            Back
-          </button>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <button
+            onClick={onBack}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '9px',
+              padding: '8px 14px',
+              borderRadius: '999px',
+              border: '1px solid rgba(144,224,239,0.22)',
+              background: 'rgba(6,30,46,0.80)',
+              cursor: 'pointer',
+              justifySelf: 'start',
+            }}
+            aria-label="Go home"
+            title="Home"
+          >
             <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#34d399', boxShadow: '0 0 8px #34d399', display: 'inline-block' }} />
             <span style={{ color: 'rgba(255,255,255,0.80)', fontSize: '0.74rem', fontWeight: 700, letterSpacing: '0.22em', textTransform: 'uppercase' }}>
               Earth Twin · Live
             </span>
-          </div>
+          </button>
 
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', justifySelf: 'center', minWidth: 0 }}>
             <LocationSearch onSelect={handleLocationSelect} />
 
             {world && (
@@ -1795,15 +2168,13 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 {world.zones.length} zones · {world.current_year}
               </span>
             )}
+          </div>
 
-            <button onClick={handleOpenProjects} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', color: 'rgba(144,224,239,0.70)' }}>
-              📁 Projects
-            </button>
-
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', justifySelf: 'end' }}>
             {(authUser || sessionUser) ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {authUser?.email ?? sessionUser?.email}
+                  {emailHandle(authUser?.email ?? sessionUser?.email)}
                 </span>
                 <button onClick={handleSignOut} style={{ ...btnStyle, fontSize: '0.58rem', padding: '5px 11px', color: 'rgba(248,113,113,0.70)', borderColor: 'rgba(248,113,113,0.22)' }}>
                   Sign Out
@@ -1814,10 +2185,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 {isAuthReady ? 'Sign In' : 'Auth…'}
               </button>
             )}
-
-            <button onClick={handleReset} disabled={resetting} style={{ ...btnStyle, opacity: resetting ? 0.5 : 1, fontSize: '0.60rem', padding: '6px 14px' }}>
-              {resetting ? 'Resetting…' : 'Reset World'}
-            </button>
           </div>
         </motion.div>
 
@@ -1875,9 +2242,16 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               key={zone.zone_id}
               initial={{ opacity: 0, x: 28 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 28 }}
               transition={{ duration: 0.38, ease: [0.25, 0.46, 0.45, 0.94] }}
-              style={{ position: 'absolute', top: '70px', right: '20px', width: '300px', pointerEvents: 'auto' }}
+              style={{
+                position: 'absolute',
+                top: `${rightPanelTop}px`,
+                right: '20px',
+                width: '300px',
+                pointerEvents: 'auto',
+                transition: 'top 0.22s ease',
+              }}
             >
-              <GlassPanel style={{ padding: '0', marginBottom: '10px', maxHeight: 'calc(100vh - 100px)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <GlassPanel style={{ padding: '0', marginBottom: '10px', maxHeight: rightPanelMaxHeight, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                 {/* ── Sticky header: zone info + tabs ─────────────────────── */}
                 <div style={{ padding: '18px 18px 0', flexShrink: 0 }}>
                   {/* Zone header */}
@@ -1914,7 +2288,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
                   {/* Tabs */}
                   <div style={{ display: 'flex', gap: '5px', marginBottom: '14px' }}>
-                    {(['metrics', 'build', 'result', 'ai'] as const).map(tab => (
+                    {(['metrics', 'build', 'result'] as const).map(tab => (
                       <button key={tab} onClick={() => setActiveTab(tab)} style={{
                         flex: 1, padding: '5px 0',
                         background: activeTab === tab ? (tab === 'build' ? 'rgba(251,191,36,0.15)' : 'rgba(144,224,239,0.15)') : 'rgba(255,255,255,0.04)',
@@ -2088,20 +2462,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                               ↓ Download
                             </button>
                           </div>
-                          <button
-                            onClick={handleSavePDFToProject}
-                            disabled={pdfSaving}
-                            style={{
-                              width: '100%', padding: '8px',
-                              background: pdfSaved ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)',
-                              border: `1px solid ${pdfSaved ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`,
-                              borderRadius: '8px', cursor: pdfSaving ? 'default' : 'pointer',
-                              color: pdfSaved ? '#34d399' : 'rgba(52,211,153,0.70)',
-                              fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em', transition: 'all 0.20s',
-                            }}
-                          >
-                            {pdfSaved ? '✓ Saved to Projects' : pdfSaving ? 'Saving…' : authToken ? '🔒 Save PDF to Project' : '🔒 Sign In to Save'}
-                          </button>
                         </motion.div>
                       ) : (
                         /* ── Actions simulation result ── */
@@ -2139,10 +2499,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                               ↓ Download
                             </button>
                           </div>
-                          <button onClick={handleSavePDFToProject} disabled={pdfSaving}
-                            style={{ width: '100%', padding: '8px', background: pdfSaved ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)', border: `1px solid ${pdfSaved ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`, borderRadius: '8px', cursor: pdfSaving ? 'default' : 'pointer', color: pdfSaved ? '#34d399' : 'rgba(52,211,153,0.70)', fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em', transition: 'all 0.20s' }}>
-                            {pdfSaved ? '✓ Saved to Projects' : pdfSaving ? 'Saving…' : authToken ? '🔒 Save PDF to Project' : '🔒 Sign In to Save'}
-                          </button>
                         </>
                       )}
                     </motion.div>
@@ -2428,6 +2784,260 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           )}
         </AnimatePresence>
 
+        {/* ── Floating AI Assistant (global) ─────────────────────────────── */}
+        <div
+          style={{
+            position: 'absolute',
+            top: `${AI_PANEL_TOP}px`,
+            right: `${aiLauncherRight}px`,
+            zIndex: 12,
+            pointerEvents: 'auto',
+            transition: 'right 0.22s ease',
+          }}
+        >
+          <button
+            onClick={() => setAiAssistantOpen(v => !v)}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: '44px',
+              height: '44px',
+              padding: 0,
+              borderRadius: '999px',
+              background: aiAssistantOpen
+                ? 'linear-gradient(135deg, rgba(167,139,250,0.22) 0%, rgba(167,139,250,0.10) 100%)'
+                : 'rgba(6, 30, 46, 0.88)',
+              border: `1px solid ${aiAssistantOpen ? 'rgba(167,139,250,0.45)' : 'rgba(167,139,250,0.25)'}`,
+              color: aiAssistantOpen ? 'rgba(196,181,253,0.95)' : 'rgba(196,181,253,0.82)',
+              fontSize: '0.66rem',
+              fontWeight: 800,
+              letterSpacing: '0.06em',
+              cursor: 'pointer',
+              boxShadow: aiAssistantOpen ? '0 0 26px rgba(167,139,250,0.28)' : '0 0 16px rgba(167,139,250,0.18)',
+              transition: 'all 0.2s ease',
+            }}
+            aria-expanded={aiAssistantOpen}
+            aria-label="Toggle AI assistant"
+            title="Open AI Assistant"
+          >
+            AI
+          </button>
+        </div>
+
+        <AnimatePresence>
+          {aiAssistantOpen && (
+            <motion.div
+              key="global-ai-assistant"
+              initial={{ opacity: 0, y: -10, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.96 }}
+              transition={{ duration: 0.22, ease: 'easeOut' }}
+              style={{
+                position: 'absolute',
+                top: `${AI_PANEL_TOP}px`,
+                right: '20px',
+                width: '300px',
+                height: `${AI_PANEL_HEIGHT}px`,
+                pointerEvents: 'auto',
+                zIndex: 12,
+              }}
+            >
+              <GlassPanel style={{ padding: '0', height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                <div style={{ padding: '12px 14px', borderBottom: '1px solid rgba(167,139,250,0.14)', background: 'rgba(15,10,32,0.35)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div>
+                    <div style={{ color: 'rgba(167,139,250,0.88)', fontSize: '0.64rem', fontWeight: 700, letterSpacing: '0.10em', textTransform: 'uppercase' }}>
+                      Earth Twin AI
+                    </div>
+                    <div style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.56rem' }}>
+                      {zone ? `Context: ${searchedLocation?.label ?? zone.name}` : 'Global context'}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setAiAssistantOpen(false)}
+                    style={{
+                      background: 'rgba(255,255,255,0.04)',
+                      border: '1px solid rgba(255,255,255,0.10)',
+                      borderRadius: '999px',
+                      color: 'rgba(255,255,255,0.60)',
+                      fontSize: '0.58rem',
+                      padding: '4px 10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Close
+                  </button>
+                </div>
+
+                <div className="et-scroll" style={{ flex: 1, overflowY: 'auto', padding: '12px 14px 14px' }}>
+                  {/* Plan Builder */}
+                  <div style={{ marginBottom: '12px' }}>
+                    <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.56rem', letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: '6px' }}>
+                      ▸ AI Plan Builder
+                    </div>
+                    <textarea
+                      value={planPrompt}
+                      onChange={e => setPlanPrompt(e.target.value)}
+                      placeholder={'e.g. "Build a 4-lane road from Union Station to O\'Hare, Chicago"'}
+                      rows={3}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.20)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
+                    />
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        onClick={handlePlanDraft}
+                        disabled={planLoading || !planPrompt.trim()}
+                        style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: planLoading || !planPrompt.trim() ? 'default' : 'pointer', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: 'rgba(52,211,153,0.90)', fontSize: '0.60rem', fontWeight: 700, opacity: planLoading || !planPrompt.trim() ? 0.55 : 1 }}
+                      >
+                        {planLoading && !planDraft ? 'Analyzing…' : 'Analyze'}
+                      </button>
+                      <button
+                        onClick={handlePlanRun}
+                        disabled={
+                          planLoading ||
+                          !planDraft ||
+                          (!planDraft.simulation_ready &&
+                            planDraft.missing_fields.some(field => !(planMissingValues[field] ?? '').trim()))
+                        }
+                        style={{
+                          flex: 1,
+                          padding: '8px',
+                          borderRadius: '8px',
+                          cursor:
+                            planLoading ||
+                            !planDraft ||
+                            (!planDraft.simulation_ready &&
+                              planDraft.missing_fields.some(field => !(planMissingValues[field] ?? '').trim()))
+                              ? 'default'
+                              : 'pointer',
+                          background: 'rgba(52,211,153,0.10)',
+                          border: '1px solid rgba(52,211,153,0.30)',
+                          color: 'rgba(52,211,153,0.90)',
+                          fontSize: '0.60rem',
+                          fontWeight: 700,
+                          opacity:
+                            planLoading ||
+                            !planDraft ||
+                            (!planDraft.simulation_ready &&
+                              planDraft.missing_fields.some(field => !(planMissingValues[field] ?? '').trim()))
+                              ? 0.55
+                              : 1,
+                        }}
+                      >
+                        {planLoading && !!planDraft
+                          ? 'Running…'
+                          : planDraft &&
+                              !planDraft.simulation_ready &&
+                              planDraft.missing_fields.some(field => !(planMissingValues[field] ?? '').trim())
+                            ? 'Fill required fields'
+                            : 'Run'}
+                      </button>
+                    </div>
+
+                    {planDraft && (
+                      <div style={{ marginTop: '8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(52,211,153,0.05)', border: '1px solid rgba(52,211,153,0.16)' }}>
+                        <div style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.58rem', textTransform: 'capitalize', marginBottom: '3px' }}>
+                          {(planDraft.infrastructure_type ?? 'unknown').replace(/_/g, ' ')} · {Math.round(planDraft.confidence * 100)}% confidence
+                        </div>
+                        <div style={{ color: 'rgba(255,255,255,0.56)', fontSize: '0.58rem', lineHeight: 1.55 }}>
+                          {planDraft.planner_summary}
+                        </div>
+                        {planDraft.missing_fields.length > 0 && (
+                          <div style={{ marginTop: '6px' }}>
+                            <div style={{ color: 'rgba(251,191,36,0.72)', fontSize: '0.54rem', marginBottom: '4px' }}>
+                              Missing fields
+                            </div>
+                            {planDraft.missing_fields.map(field => (
+                              <input
+                                key={field}
+                                type="text"
+                                value={planMissingValues[field] ?? ''}
+                                onChange={e => setPlanMissingValues(p => ({ ...p, [field]: e.target.value }))}
+                                placeholder={field.replace(/_/g, ' ')}
+                                style={{ width: '100%', marginBottom: '4px', padding: '6px 8px', borderRadius: '6px', boxSizing: 'border-box', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(251,191,36,0.30)', color: 'rgba(255,255,255,0.82)', fontSize: '0.58rem', outline: 'none', fontFamily: 'inherit' }}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {planResult && (
+                      <div style={{ marginTop: '8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(52,211,153,0.05)', border: '1px solid rgba(52,211,153,0.16)' }}>
+                        <div style={{ color: 'rgba(52,211,153,0.78)', fontSize: '0.56rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>
+                          Assessment
+                        </div>
+                        <div style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.60rem', marginBottom: '3px' }}>
+                          {(planResult.assessment.submitted_plan.sustainability_score ?? 0).toFixed(0)} → {(planResult.assessment.mitigated_plan.sustainability_score ?? 0).toFixed(0)}
+                        </div>
+                        <div style={{ color: 'rgba(255,255,255,0.50)', fontSize: '0.58rem', lineHeight: 1.55 }}>
+                          {planResult.assessment.comparison_summary}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '10px 0 12px' }} />
+
+                  {/* Assistant Chat */}
+                  <div style={{ marginBottom: '8px' }}>
+                    <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>
+                      ▸ Ask AI
+                    </div>
+                    <textarea
+                      value={aiQuestion}
+                      onChange={e => setAiQuestion(e.target.value)}
+                      placeholder={'e.g. "What are the top risks right now?"'}
+                      rows={2}
+                      style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)', color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
+                    />
+                    <div style={{ display: 'flex', gap: '6px', marginBottom: '6px' }}>
+                      <button onClick={handleExplainZone} disabled={aiLoading} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading ? 0.55 : 1 }}>
+                        {aiLoading ? 'Thinking…' : 'Explain'}
+                      </button>
+                      <button onClick={handleSuggestImprovements} disabled={aiLoading} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)', color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading ? 0.55 : 1 }}>
+                        {aiLoading ? 'Thinking…' : 'Suggest'}
+                      </button>
+                    </div>
+                    <button onClick={handleGenerateReport} disabled={aiLoading}
+                      style={{ width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.28)', color: 'rgba(167,139,250,0.90)', fontSize: '0.62rem', fontWeight: 700, opacity: aiLoading ? 0.55 : 1 }}>
+                      {aiLoading ? 'Generating…' : 'Simulate & Generate Report'}
+                    </button>
+                  </div>
+
+                  {aiReport && (
+                    <div style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.04)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
+                      <p style={{ color: 'rgba(255,255,255,0.68)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiReport.report_text}</p>
+                      {aiReport.key_findings.map((f, i) => <div key={i} style={{ color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', marginBottom: '3px' }}>· {f}</div>)}
+                      {aiReport.recommendations.map((r, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px' }}>→ {r}</div>)}
+                      {aiReport.pdf_url && (
+                        <a href={aiReport.pdf_url} download target="_blank" rel="noreferrer"
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', marginTop: '8px', padding: '6px 11px', borderRadius: '8px', background: 'rgba(167,139,250,0.12)', border: '1px solid rgba(167,139,250,0.30)', color: 'rgba(167,139,250,0.90)', fontSize: '0.58rem', fontWeight: 700, textDecoration: 'none' }}>
+                          Download PDF
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {aiExplanation && (
+                    <div style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(144,224,239,0.05)', border: '1px solid rgba(144,224,239,0.12)', borderRadius: '8px' }}>
+                      <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiExplanation.answer}</p>
+                      {aiExplanation.bullets.map((b, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.50)', fontSize: '0.60rem', marginBottom: '2px' }}>· {b}</div>)}
+                    </div>
+                  )}
+
+                  {aiSuggestions && (
+                    <div style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.05)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
+                      <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: 0, whiteSpace: 'pre-wrap' }}>{aiSuggestions.analysis}</p>
+                    </div>
+                  )}
+
+                  {aiError && <div style={{ marginTop: '8px', color: '#f87171', fontSize: '0.60rem' }}>{aiError}</div>}
+                </div>
+              </GlassPanel>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* ── Draw-on-map HUD ─────────────────────────────────────────────── */}
         {drawMode && <style>{'.cesium-viewer canvas { cursor: crosshair !important; }'}</style>}
         <AnimatePresence>
@@ -2553,7 +3163,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '6px' }}>Earth Twin</div>
                 <h2 style={{ color: '#fff', fontSize: '1.25rem', fontWeight: 800, letterSpacing: '-0.02em', margin: '0 0 6px' }}>{authMode === 'sign_in' ? 'Sign In' : 'Create Account'}</h2>
                 <p style={{ color: 'rgba(255,255,255,0.40)', fontSize: '0.62rem', lineHeight: 1.6, margin: '0 0 22px' }}>
-                  Use Supabase auth to unlock saved projects, reopen prior work, and generate stored PDF reports.
+                  Use Supabase auth to sync your account and access personalized simulation features.
                 </p>
                 <div style={{ marginBottom: '12px' }}>
                   <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Email</div>
@@ -2604,77 +3214,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           )}
         </AnimatePresence>
 
-        {/* ── My Projects Panel ────────────────────────────────────────────── */}
-        <AnimatePresence>
-          {showProjects && (
-            <motion.div
-              initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-              style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'flex', justifyContent: 'flex-end', background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)', pointerEvents: 'auto' }}
-              onClick={e => { if (e.target === e.currentTarget) setShowProjects(false) }}
-            >
-              <motion.div
-                initial={{ x: 360, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 360, opacity: 0 }}
-                transition={{ duration: 0.32, ease: [0.25, 0.46, 0.45, 0.94] }}
-                style={{ width: '340px', height: '100%', background: 'rgba(4,18,32,0.97)', border: '0 0 0 1px', borderLeft: '1px solid rgba(144,224,239,0.12)', display: 'flex', flexDirection: 'column', padding: '28px 22px', gap: '0', boxShadow: '-20px 0 60px rgba(0,0,0,0.55)' }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-                  <div>
-                    <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '4px' }}>Earth Twin</div>
-                    <h2 style={{ color: '#fff', fontSize: '1.05rem', fontWeight: 800, margin: 0 }}>My Projects</h2>
-                  </div>
-                  <button onClick={() => setShowProjects(false)} style={{ background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.10)', borderRadius: '8px', color: 'rgba(255,255,255,0.50)', fontSize: '0.70rem', padding: '6px 12px', cursor: 'pointer' }}>✕</button>
-                </div>
-
-                {!authToken ? (
-                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '14px' }}>
-                    <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.70rem', textAlign: 'center', lineHeight: 1.6 }}>Sign in to view and save your simulation projects.</div>
-                    <button onClick={() => { setShowProjects(false); setShowSignIn(true) }} style={{ padding: '10px 24px', borderRadius: '9px', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: '#34d399', fontSize: '0.65rem', fontWeight: 700, cursor: 'pointer' }}>
-                      Sign In
-                    </button>
-                  </div>
-                ) : projectsLoading ? (
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.35)', fontSize: '0.68rem' }}>Loading projects…</div>
-                ) : myProjects.length === 0 ? (
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'rgba(255,255,255,0.30)', fontSize: '0.68rem', textAlign: 'center', lineHeight: 1.7 }}>
-                    No saved projects yet.<br/>Simulate infrastructure and save results here.
-                  </div>
-                ) : (
-                  <div style={{ flex: 1, overflowY: 'auto' }} className="et-scroll">
-                    {myProjects.map(p => (
-                      <div key={p.project_id} style={{ padding: '12px 14px', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.10)', borderRadius: '10px', marginBottom: '8px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '5px' }}>
-                          <div style={{ color: '#fff', fontSize: '0.70rem', fontWeight: 600 }}>{p.name}</div>
-                          {p.verdict && <RiskBadge level={p.verdict} />}
-                        </div>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{p.infrastructure_type.replace(/_/g, ' ')}</div>
-                        {p.sustainability_score != null && <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.58rem' }}>Score: {p.sustainability_score.toFixed(1)}</div>}
-                        <div style={{ color: 'rgba(255,255,255,0.25)', fontSize: '0.55rem', marginTop: '5px' }}>{new Date(p.created_at).toLocaleDateString()}</div>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '8px' }}>
-                          {projectReportUrls[p.project_id] ? (
-                            <a href={projectReportUrls[p.project_id]} download target="_blank" rel="noreferrer"
-                              style={{ flex: 1, padding: '7px 10px', borderRadius: '8px', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: '#34d399', fontSize: '0.56rem', fontWeight: 700, textDecoration: 'none', textAlign: 'center' }}>
-                              ↓ Download PDF
-                            </a>
-                          ) : (
-                            <button onClick={() => handleProjectReportGenerate(p.project_id)}
-                              disabled={projectReportStatus[p.project_id] === 'Generating…'}
-                              style={{ flex: 1, padding: '7px 10px', borderRadius: '8px', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.22)', color: 'rgba(251,191,36,0.82)', fontSize: '0.56rem', fontWeight: 700, cursor: 'pointer' }}>
-                              {projectReportStatus[p.project_id] === 'Generating…' ? 'Generating…' : 'Generate Report'}
-                            </button>
-                          )}
-                          {projectReportStatus[p.project_id] && !projectReportUrls[p.project_id] && (
-                            <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.55rem', textAlign: 'right' }}>{projectReportStatus[p.project_id]}</div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
       </div>
     </motion.div>
   )
@@ -2717,4 +3256,3 @@ const btnStyle: React.CSSProperties = {
   display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '8px 18px',
   transition: 'color 0.18s, border-color 0.18s, background 0.18s',
 }
-

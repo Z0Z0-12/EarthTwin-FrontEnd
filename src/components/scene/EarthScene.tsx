@@ -8,19 +8,20 @@ interface EarthProps {
   rotRef?:          React.RefObject<number>
   targetRotation?:  number | null
   controlsEnabled?: boolean
-  onDoubleClick?:   () => void
+  onSingleClick?:   () => void
 }
 
-function Earth({ rotRef, targetRotation, controlsEnabled, onDoubleClick }: EarthProps) {
+function Earth({ rotRef, targetRotation, controlsEnabled, onSingleClick }: EarthProps) {
   const { scene }    = useGLTF('/earth.glb')
   const ref          = useRef<Group>(null)
   const { gl }       = useThree()
   const isDragging   = useRef(false)
+  const dragDistance = useRef(0)
   const lastX        = useRef(0)
   const spinVelocity = useRef(0)
   // Ref keeps the callback fresh without forcing the effect to re-run
-  const onDblRef     = useRef(onDoubleClick)
-  useEffect(() => { onDblRef.current = onDoubleClick }, [onDoubleClick])
+  const onClickRef   = useRef(onSingleClick)
+  useEffect(() => { onClickRef.current = onSingleClick }, [onSingleClick])
 
   useEffect(() => {
     if (!controlsEnabled) {
@@ -32,6 +33,7 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onDoubleClick }: Earth
 
     const onDown = (e: PointerEvent) => {
       isDragging.current   = true
+      dragDistance.current = 0
       lastX.current        = e.clientX
       spinVelocity.current = 0
       canvas.setPointerCapture(e.pointerId)
@@ -39,27 +41,27 @@ function Earth({ rotRef, targetRotation, controlsEnabled, onDoubleClick }: Earth
     const onMove = (e: PointerEvent) => {
       if (!isDragging.current || !ref.current) return
       const dx = e.clientX - lastX.current
+      dragDistance.current  += Math.abs(dx)
       ref.current.rotation.y += dx * 0.006
       spinVelocity.current    = dx * 0.006
       lastX.current           = e.clientX
     }
     const onUp = (e: PointerEvent) => {
+      const wasClick = dragDistance.current < 3
       isDragging.current = false
       canvas.releasePointerCapture(e.pointerId)
+      if (wasClick) onClickRef.current?.()
     }
-    const onDblClick = () => { onDblRef.current?.() }
 
     canvas.addEventListener('pointerdown',   onDown)
     canvas.addEventListener('pointermove',   onMove)
     canvas.addEventListener('pointerup',     onUp)
     canvas.addEventListener('pointercancel', onUp)
-    canvas.addEventListener('dblclick',      onDblClick)
     return () => {
       canvas.removeEventListener('pointerdown',   onDown)
       canvas.removeEventListener('pointermove',   onMove)
       canvas.removeEventListener('pointerup',     onUp)
       canvas.removeEventListener('pointercancel', onUp)
-      canvas.removeEventListener('dblclick',      onDblClick)
     }
   }, [controlsEnabled, gl.domElement])
 
@@ -101,11 +103,11 @@ interface Props {
   targetRotation?:  number | null
   cameraZ?:         MotionValue<number>
   controlsEnabled?: boolean
-  onDoubleClick?:   () => void
+  onSingleClick?:   () => void
 }
 
 export default function EarthScene({
-  rotRef, targetRotation, cameraZ, controlsEnabled = true, onDoubleClick,
+  rotRef, targetRotation, cameraZ, controlsEnabled = true, onSingleClick,
 }: Props) {
   return (
     <Canvas
@@ -122,7 +124,7 @@ export default function EarthScene({
           rotRef={rotRef}
           targetRotation={targetRotation}
           controlsEnabled={controlsEnabled}
-          onDoubleClick={onDoubleClick}
+          onSingleClick={onSingleClick}
         />
       </Suspense>
 

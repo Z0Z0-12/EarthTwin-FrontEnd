@@ -11,6 +11,11 @@ export type ZoneType             = 'forest' | 'city' | 'industrial' | 'coastal' 
 export type PlanVerdict          = 'recommended' | 'conditional' | 'not_recommended'
 export type MitigationCommitment = 'low' | 'medium' | 'high'
 export type PlannerProjectType   = 'industrial_facility' | 'roadway_logistics_expansion' | 'mixed_use_redevelopment'
+export type InfrastructureType   =
+  | 'road' | 'highway' | 'bridge' | 'building' | 'buildings'
+  | 'airport' | 'solar_farm' | 'solar_panel'
+  | 'dam' | 'industrial'
+  | null
 
 // ── Zone / World ──────────────────────────────────────────────────────────────
 
@@ -236,6 +241,8 @@ export interface MyProject {
   infrastructure_type: string
   verdict?:            string
   sustainability_score?:number
+  location?:           { latitude: number; longitude: number }
+  zone_id?:            string
   text_planning?: {
     original_prompt:  string
     planner_summary:  string
@@ -243,6 +250,17 @@ export interface MyProject {
     assumptions:      string[]
     missing_fields:   string[]
     overrides_used:   boolean
+  }
+  simulation_result?: {
+    delta_sustainability?: number
+    delta_temperature?:    number
+    delta_co2?:            number
+    delta_biodiversity?:   number
+    land_cleared_sqkm?:    number
+    new_risk_level?:       string
+    narrative?:            string
+    pdf_url?:              string
+    [key: string]:         unknown
   }
 }
 
@@ -288,7 +306,7 @@ export interface LocationContext {
 
 export interface TextDraftResponse {
   // Extraction
-  infrastructure_type:           string | null
+  infrastructure_type:           InfrastructureType
   project_type:                  string | null
   planner_summary:               string
   confidence:                    number
@@ -307,8 +325,10 @@ export interface TextDraftResponse {
 }
 
 export interface PlanAssessmentResult {
+  plan_score?:           number
   sustainability_score:  number
-  risk_level:            string
+  risk_level?:           string
+  verdict?:              PlanVerdict
   overall_outlook?:      string
   top_risks?:            string[]
   required_mitigations?: string[]
@@ -330,6 +350,7 @@ export interface TextRunResponse {
 
 export interface SuggestImprovementsRequest {
   zone_id:             string
+  location_label?:     string | null
   goal:                string
   zone_name:           string
   actions:             { action_type: string; intensity: number; duration_years: number }[]
@@ -347,6 +368,7 @@ export interface SuggestImprovementsResponse {
 // ── Simulation Report ─────────────────────────────────────────────────────────
 
 export interface SimulationReportRequest {
+  location_label?:      string | null
   goal:                 string
   zone_name:            string
   actions:              string[]
@@ -460,8 +482,12 @@ export const getBuildOptions = (): Promise<BuildSection[]> =>
     return [] as BuildSection[]
   })
 
-export const explainZone = (zone_id: string, question: string, mode: SimulationMode = 'planning') =>
-  post<AIExplainResponse>('/ai/explain', { zone_id, question, mode })
+export const explainZone = (
+  zone_id: string,
+  question: string,
+  mode: SimulationMode = 'planning',
+  location_label?: string | null,
+) => post<AIExplainResponse>('/ai/explain', { zone_id, question, mode, ...(location_label ? { location_label } : {}) })
 
 export const suggestImprovements = (req: SuggestImprovementsRequest) =>
   post<SuggestImprovementsResponse>('/ai/suggest-improvements', req)
@@ -493,7 +519,7 @@ export const textPlanRun = (req: {
   geometry_points:       GeometryPoint[]
   mitigation_commitment: MitigationCommitment
   confirmed_overrides?:  {
-    infrastructure_type?:              string | null
+    infrastructure_type?:              InfrastructureType
     infrastructure_details?:           Record<string, number | string | boolean>
     footprint_acres?:                  number | null
     estimated_daily_vehicle_trips?:    number | null
