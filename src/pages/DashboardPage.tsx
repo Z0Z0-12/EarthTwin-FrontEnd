@@ -12,7 +12,7 @@ import {
   type GeometryPoint, type GeometryResolveResponse,
   type AIExplainResponse, type SuggestImprovementsResponse,
   type SimulationReportResponse, type MyProject, type AuthUser,
-  type TextDraftResponse, type ProposalAssessmentResponse,
+  type TextDraftResponse, type TextRunResponse, type MitigationCommitment,
 } from '@/api/earthTwin'
 import { useAuth } from '@/auth/AuthProvider'
 import { isSupabaseConfigured } from '@/lib/supabase'
@@ -516,12 +516,14 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [goalPrompt,     setGoalPrompt]      = useState('')
 
   // ── AI Plan Builder state (Flow 1 — RAG + Gemini) ─────────────────────────
-  const [planPrompt,    setPlanPrompt]    = useState('')
-  const [planDraft,     setPlanDraft]     = useState<TextDraftResponse | null>(null)
-  const [planOverrides, setPlanOverrides] = useState<Record<string, string>>({})
-  const [planResult,    setPlanResult]    = useState<ProposalAssessmentResponse | null>(null)
-  const [planLoading,   setPlanLoading]   = useState(false)
-  const [planError,     setPlanError]     = useState<string | null>(null)
+  const [planPrompt,       setPlanPrompt]       = useState('')
+  const [planDraft,        setPlanDraft]        = useState<TextDraftResponse | null>(null)
+  const [planMissingValues,setPlanMissingValues] = useState<Record<string, string>>({})
+  const [planMitigation,   setPlanMitigation]   = useState<MitigationCommitment>('medium')
+  const [planResult,       setPlanResult]       = useState<TextRunResponse | null>(null)
+  const [planLoading,      setPlanLoading]      = useState(false)
+  const [planError,        setPlanError]        = useState<string | null>(null)
+  const aiSuggestPinsRef = useRef<string[]>([])
   const [projectReportUrls, setProjectReportUrls] = useState<Record<string, string>>({})
 
   // ── Build / infrastructure state ──────────────────────────────────────────
@@ -1187,10 +1189,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         text_planning: planDraft ? {
           original_prompt:  planPrompt,
           planner_summary:  planDraft.planner_summary,
-          inferred_type:    planDraft.inferred_type,
+          inferred_type:    planDraft.infrastructure_type ?? '',
           assumptions:      planDraft.assumptions,
           missing_fields:   planDraft.missing_fields,
-          overrides_used:   Object.keys(planOverrides).length > 0,
+          overrides_used:   Object.keys(planMissingValues).length > 0,
         } : undefined,
       }, authToken)
       setSavedSuccess(true)
@@ -1321,28 +1323,120 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   // ── AI Plan Builder handlers (Flow 1 — RAG + Gemini) ──────────────────────
   const handlePlanDraft = async () => {
     if (!planPrompt.trim()) return
-    setPlanLoading(true); setPlanError(null); setPlanDraft(null); setPlanResult(null); setPlanOverrides({})
+    setPlanLoading(true); setPlanError(null); setPlanDraft(null); setPlanResult(null); setPlanMissingValues({})
     try {
-      const pts = drawPointsRef.current.length > 0 ? drawPointsRef.current : undefined
-      const draft = await textPlanDraft({ prompt: planPrompt.trim(), geometry_points: pts })
+      const draft = await textPlanDraft({
+        prompt:          planPrompt.trim(),
+        geometry_points: drawPointsRef.current,
+      })
       setPlanDraft(draft)
-      const overrides: Record<string, string> = {}
-      for (const [k, v] of Object.entries(draft.extracted_fields)) overrides[k] = String(v)
-      setPlanOverrides(overrides)
-    } catch { setPlanError('AI planning failed — check your input and try again.') }
+
+      // Seed missing-field inputs with any already-known values
+      const init: Record<string, string> = {}
+      for (const f of draft.missing_fields) {
+        const known = draft.infrastructure_details?.[f]
+        if (known != null) init[f] = String(known)
+      }
+      setPlanMissingValues(init)
+
+      const viewer = viewerRef.current
+      if (viewer) {
+        // Remove previous AI suggestion pins
+        aiSuggestPinsRef.current.forEach(id => viewer.entities.removeById(id))
+        aiSuggestPinsRef.current = []
+
+        // Place new AI-suggested pins on the globe
+        if (draft.suggested_geometry_points.length > 0) {
+          draft.suggested_geometry_points.forEach((pt, i) => {
+            const id = `ai-suggestion-pin-${i}`
+            viewer.entities.add({
+              id,
+              position: Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude),
+              point: { pixelSize: 12, color: Cesium.Color.ORANGE.withAlpha(0.95), outlineColor: Cesium.Color.WHITE.withAlpha(0.6), outlineWidth: 2 },
+              label: {
+                text: pt.label, font: '12px Inter, sans-serif',
+                fillColor: Cesium.Color.WHITE.withAlpha(0.88),
+                outlineColor: Cesium.Color.BLACK.withAlpha(0.5), outlineWidth: 2,
+                style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+                pixelOffset: new Cesium.Cartesian2(0, -22),
+                verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+              },
+            })
+            aiSuggestPinsRef.current.push(id)
+          })
+
+          // Fly to show all suggested points
+          if (draft.suggested_geometry_points.length >= 2) {
+            const lons = draft.suggested_geometry_points.map(p => p.longitude)
+            const lats = draft.suggested_geometry_points.map(p => p.latitude)
+            viewer.camera.flyTo({
+              destination: Cesium.Rectangle.fromDegrees(
+                Math.min(...lons) - 0.05, Math.min(...lats) - 0.05,
+                Math.max(...lons) + 0.05, Math.max(...lats) + 0.05,
+              ),
+              duration: 2.2,
+            })
+          } else {
+            const pt = draft.suggested_geometry_points[0]
+            viewer.camera.flyTo({
+              destination: Cesium.Cartesian3.fromDegrees(pt.longitude, pt.latitude, 80_000),
+              orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+              duration: 2.2,
+            })
+          }
+        }
+      }
+
+      // Auto-select the resolved zone (no camera fly — we already flew above)
+      if (draft.resolved_zone_id) {
+        handleZoneSelect(draft.resolved_zone_id, { noFly: true })
+        if (draft.resolved_location_label) {
+          setSearchedLocation({ label: draft.resolved_location_label, lat: draft.location_context?.latitude ?? 0, lon: draft.location_context?.longitude ?? 0 })
+          searchedLocationRef.current = { lat: draft.location_context?.latitude ?? 0, lon: draft.location_context?.longitude ?? 0 }
+        }
+      }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : ''
+      if (msg.includes('422')) setPlanError('Unsupported infrastructure type. Try road or airport.')
+      else if (msg.includes('503')) setPlanError('AI service unavailable — please try again in a moment.')
+      else setPlanError('Analysis failed — check your prompt and try again.')
+    }
     finally { setPlanLoading(false) }
   }
 
   const handlePlanRun = async () => {
-    if (!planPrompt.trim()) return
+    if (!planPrompt.trim() || !planDraft) return
     setPlanLoading(true); setPlanError(null)
     try {
-      const pts = drawPointsRef.current.length > 0 ? drawPointsRef.current : undefined
-      const overridesParsed: Record<string, number | string> = {}
-      for (const [k, v] of Object.entries(planOverrides)) overridesParsed[k] = isNaN(Number(v)) ? v : Number(v)
-      const result = await textPlanRun({ prompt: planPrompt.trim(), geometry_points: pts, overrides: overridesParsed })
+      // Use suggested points from draft if user hasn't drawn manually
+      const geoPoints = drawPointsRef.current.length > 0
+        ? drawPointsRef.current
+        : planDraft.suggested_geometry_points.map(p => ({ latitude: p.latitude, longitude: p.longitude }))
+
+      // Merge known details with user-filled missing values
+      const mergedDetails: Record<string, number | string | boolean> = { ...planDraft.infrastructure_details }
+      for (const [k, v] of Object.entries(planMissingValues)) {
+        mergedDetails[k] = isNaN(Number(v)) ? v : Number(v)
+      }
+
+      const result = await textPlanRun({
+        prompt:                planPrompt.trim(),
+        geometry_points:       geoPoints,
+        mitigation_commitment: planMitigation,
+        confirmed_overrides: {
+          infrastructure_type:   planDraft.infrastructure_type,
+          infrastructure_details:mergedDetails,
+          footprint_acres:       planDraft.footprint_acres,
+          estimated_daily_vehicle_trips: planDraft.estimated_daily_vehicle_trips,
+          buildout_years:        planDraft.buildout_years,
+        },
+      })
       setPlanResult(result)
-    } catch { setPlanError('Simulation failed — fill in missing fields and try again.') }
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : ''
+      if (msg.includes('422')) setPlanError('Missing required fields — please fill in all fields above.')
+      else setPlanError('Simulation failed — try again.')
+    }
     finally { setPlanLoading(false) }
   }
 
@@ -1723,13 +1817,13 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                   {activeTab === 'ai' && (
                     <motion.div key="ai" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
 
-                      {/* ── Flow 1: AI Plan Builder (RAG + Gemini) ─────────── */}
+                      {/* ── Flow 1: AI Plan Builder ─────────────────────────── */}
                       <div style={{ marginBottom: '4px' }}>
                         <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ AI Plan Builder</div>
                         <textarea
                           value={planPrompt}
                           onChange={e => setPlanPrompt(e.target.value)}
-                          placeholder={'e.g. "I want to build an airport with 3 runways connecting to downtown"'}
+                          placeholder={'e.g. "Build a 4-lane road from Union Station to O\'Hare, Chicago"'}
                           rows={3}
                           style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.20)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
                         />
@@ -1747,72 +1841,159 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                       {planDraft && (
                         <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
                           style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.18)', borderRadius: '10px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                            <div style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.62rem', fontWeight: 700, textTransform: 'capitalize' }}>{planDraft.inferred_type.replace(/_/g, ' ')}</div>
-                            <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.56rem' }}>confidence {Math.round(planDraft.confidence * 100)}%</div>
+
+                          {/* Header row: type + confidence */}
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                            <div style={{ color: 'rgba(52,211,153,0.88)', fontSize: '0.64rem', fontWeight: 700, textTransform: 'capitalize' }}>
+                              {(planDraft.infrastructure_type ?? 'Unknown').replace(/_/g, ' ')}
+                            </div>
+                            <div style={{
+                              padding: '2px 8px', borderRadius: '999px', fontSize: '0.55rem', fontWeight: 700,
+                              background: planDraft.confidence >= 0.65 ? 'rgba(52,211,153,0.15)' : planDraft.confidence >= 0.50 ? 'rgba(251,191,36,0.15)' : 'rgba(248,113,113,0.15)',
+                              color:      planDraft.confidence >= 0.65 ? '#34d399' : planDraft.confidence >= 0.50 ? '#fbbf24' : '#f87171',
+                            }}>
+                              {Math.round(planDraft.confidence * 100)}% confidence
+                            </div>
                           </div>
-                          <p style={{ color: 'rgba(255,255,255,0.60)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planDraft.planner_summary}</p>
+
+                          {/* Low-confidence warning */}
+                          {planDraft.confidence < 0.65 && (
+                            <div style={{ padding: '6px 9px', marginBottom: '8px', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.25)', borderRadius: '6px', color: 'rgba(251,191,36,0.85)', fontSize: '0.58rem', lineHeight: 1.5 }}>
+                              ⚠ Low confidence — please confirm the infrastructure type before running.
+                            </div>
+                          )}
+
+                          {/* Location resolved */}
+                          {(planDraft.resolved_location_label ?? planDraft.location_context?.label) && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginBottom: '7px' }}>
+                              <span style={{ fontSize: '0.70rem' }}>📍</span>
+                              <span style={{ color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600 }}>
+                                {planDraft.resolved_location_label ?? planDraft.location_context?.label}
+                              </span>
+                              {planDraft.suggested_geometry_points.length > 0 && (
+                                <span style={{ color: 'rgba(255,165,0,0.70)', fontSize: '0.56rem' }}>
+                                  · {planDraft.suggested_geometry_points.length} point{planDraft.suggested_geometry_points.length > 1 ? 's' : ''} placed on map
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Summary */}
+                          <p style={{ color: 'rgba(255,255,255,0.58)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planDraft.planner_summary}</p>
+
+                          {/* Assumptions */}
                           {planDraft.assumptions.length > 0 && (
                             <div style={{ marginBottom: '8px' }}>
-                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Assumptions</div>
-                              {planDraft.assumptions.map((a, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.58rem', marginBottom: '2px' }}>· {a}</div>)}
+                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>AI Assumptions</div>
+                              {planDraft.assumptions.map((a, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.42)', fontSize: '0.58rem', marginBottom: '2px' }}>· {a}</div>)}
                             </div>
                           )}
-                          {planDraft.missing_fields.length > 0 && (
-                            <div style={{ marginBottom: '10px' }}>
-                              <div style={{ color: 'rgba(251,191,36,0.65)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '6px' }}>Fill in missing fields</div>
-                              {planDraft.missing_fields.map(field => (
-                                <div key={field} style={{ marginBottom: '6px' }}>
-                                  <div style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{field.replace(/_/g, ' ')}</div>
-                                  <input
-                                    type="text"
-                                    value={planOverrides[field] ?? ''}
-                                    onChange={e => setPlanOverrides(p => ({ ...p, [field]: e.target.value }))}
-                                    placeholder="Enter value"
-                                    style={{ width: '100%', padding: '6px 9px', borderRadius: '6px', boxSizing: 'border-box', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(251,191,36,0.25)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', outline: 'none' }}
-                                  />
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                          {Object.keys(planDraft.extracted_fields).length > 0 && planDraft.missing_fields.length === 0 && (
+
+                          {/* Extracted details */}
+                          {Object.keys(planDraft.infrastructure_details).length > 0 && (
                             <div style={{ marginBottom: '8px' }}>
-                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Extracted Fields</div>
-                              {Object.entries(planDraft.extracted_fields).map(([k, v]) => (
+                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Extracted Details</div>
+                              {Object.entries(planDraft.infrastructure_details).map(([k, v]) => (
                                 <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.58rem', marginBottom: '2px' }}>
-                                  <span style={{ color: 'rgba(255,255,255,0.40)', textTransform: 'capitalize' }}>{k.replace(/_/g, ' ')}</span>
+                                  <span style={{ color: 'rgba(255,255,255,0.38)', textTransform: 'capitalize' }}>{k.replace(/_/g, ' ')}</span>
                                   <span style={{ color: 'rgba(144,224,239,0.75)' }}>{String(v)}</span>
                                 </div>
                               ))}
                             </div>
                           )}
-                          <button onClick={handlePlanRun} disabled={planLoading}
-                            style={{ width: '100%', padding: '9px', borderRadius: '8px', cursor: planLoading ? 'default' : 'pointer', background: 'linear-gradient(135deg, rgba(52,211,153,0.20) 0%, rgba(52,211,153,0.08) 100%)', border: '1px solid rgba(52,211,153,0.38)', color: '#34d399', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: planLoading ? 0.6 : 1 }}>
-                            {planLoading ? 'Running simulation…' : '⟶ Run Simulation'}
-                          </button>
+
+                          {/* Missing fields — required inputs */}
+                          {planDraft.missing_fields.length > 0 && (
+                            <div style={{ marginBottom: '10px' }}>
+                              <div style={{ color: 'rgba(251,191,36,0.70)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '6px' }}>Fill in missing fields</div>
+                              {planDraft.missing_fields.map(field => (
+                                <div key={field} style={{ marginBottom: '6px' }}>
+                                  <div style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{field.replace(/_/g, ' ')}</div>
+                                  <input
+                                    type="text"
+                                    value={planMissingValues[field] ?? ''}
+                                    onChange={e => setPlanMissingValues(p => ({ ...p, [field]: e.target.value }))}
+                                    placeholder="Enter value"
+                                    style={{ width: '100%', padding: '6px 9px', borderRadius: '6px', boxSizing: 'border-box', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(251,191,36,0.30)', color: 'rgba(255,255,255,0.82)', fontSize: '0.62rem', outline: 'none', fontFamily: 'inherit' }}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Mitigation commitment selector */}
+                          <div style={{ marginBottom: '10px' }}>
+                            <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '6px' }}>Mitigation Commitment</div>
+                            <div style={{ display: 'flex', gap: '6px' }}>
+                              {(['low', 'medium', 'high'] as MitigationCommitment[]).map(m => (
+                                <button key={m} onClick={() => setPlanMitigation(m)}
+                                  style={{
+                                    flex: 1, padding: '5px', borderRadius: '6px', fontSize: '0.58rem', fontWeight: 600, cursor: 'pointer', textTransform: 'capitalize', transition: 'all 0.15s',
+                                    background: planMitigation === m ? (m === 'high' ? 'rgba(52,211,153,0.20)' : m === 'medium' ? 'rgba(144,224,239,0.15)' : 'rgba(248,113,113,0.15)') : 'rgba(255,255,255,0.04)',
+                                    border: `1px solid ${planMitigation === m ? (m === 'high' ? 'rgba(52,211,153,0.45)' : m === 'medium' ? 'rgba(144,224,239,0.35)' : 'rgba(248,113,113,0.35)') : 'rgba(255,255,255,0.08)'}`,
+                                    color: planMitigation === m ? (m === 'high' ? '#34d399' : m === 'medium' ? 'rgba(144,224,239,0.90)' : '#f87171') : 'rgba(255,255,255,0.35)',
+                                  }}>
+                                  {m}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Run button — disabled if missing fields not filled or not simulation_ready */}
+                          {(() => {
+                            const allFilled = planDraft.missing_fields.every(f => (planMissingValues[f] ?? '').trim().length > 0)
+                            const canRun = planDraft.simulation_ready || allFilled
+                            return (
+                              <button onClick={handlePlanRun} disabled={planLoading || !canRun}
+                                style={{ width: '100%', padding: '9px', borderRadius: '8px', cursor: planLoading || !canRun ? 'default' : 'pointer', background: canRun ? 'linear-gradient(135deg, rgba(52,211,153,0.22) 0%, rgba(52,211,153,0.08) 100%)' : 'rgba(255,255,255,0.04)', border: `1px solid ${canRun ? 'rgba(52,211,153,0.40)' : 'rgba(255,255,255,0.08)'}`, color: canRun ? '#34d399' : 'rgba(255,255,255,0.30)', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: planLoading ? 0.6 : 1 }}>
+                                {planLoading ? 'Running simulation…' : !canRun ? `Fill ${planDraft.missing_fields.length} missing field${planDraft.missing_fields.length > 1 ? 's' : ''} to run` : '⟶ Run Simulation'}
+                              </button>
+                            )
+                          })()}
                         </motion.div>
                       )}
 
+                      {/* Assessment result */}
                       {planResult && (
                         <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
                           style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.22)', borderRadius: '10px' }}>
-                          <div style={{ color: 'rgba(52,211,153,0.70)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '6px' }}>Simulation Result</div>
-                          <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                          <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '8px' }}>Assessment Result</div>
+
+                          {/* Score comparison */}
+                          <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
                             <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
-                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.54rem', marginBottom: '3px' }}>Plan Score</div>
-                              <div style={{ color: '#34d399', fontSize: '0.88rem', fontWeight: 700 }}>{planResult.submitted_plan.plan_score.toFixed(0)}</div>
+                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.53rem', marginBottom: '4px' }}>Without Mitigation</div>
+                              <div style={{ color: '#f87171', fontSize: '0.92rem', fontWeight: 700 }}>{planResult.assessment.submitted_plan.sustainability_score.toFixed(0)}</div>
+                              <div style={{ color: 'rgba(255,255,255,0.30)', fontSize: '0.52rem', marginTop: '2px' }}>{planResult.assessment.submitted_plan.risk_level}</div>
                             </div>
-                            <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
-                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.54rem', marginBottom: '3px' }}>With Mitigation</div>
-                              <div style={{ color: 'rgba(144,224,239,0.90)', fontSize: '0.88rem', fontWeight: 700 }}>{planResult.mitigated_plan.plan_score.toFixed(0)}</div>
+                            <div style={{ display: 'flex', alignItems: 'center', color: 'rgba(255,255,255,0.25)', fontSize: '0.80rem' }}>→</div>
+                            <div style={{ flex: 1, padding: '8px', background: 'rgba(52,211,153,0.06)', borderRadius: '8px', textAlign: 'center' }}>
+                              <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.53rem', marginBottom: '4px' }}>With Mitigation</div>
+                              <div style={{ color: '#34d399', fontSize: '0.92rem', fontWeight: 700 }}>{planResult.assessment.mitigated_plan.sustainability_score.toFixed(0)}</div>
+                              <div style={{ color: 'rgba(52,211,153,0.45)', fontSize: '0.52rem', marginTop: '2px' }}>{planResult.assessment.mitigated_plan.risk_level}</div>
                             </div>
                           </div>
-                          <p style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 6px' }}>{planResult.comparison_summary}</p>
-                          <div style={{ color: 'rgba(144,224,239,0.60)', fontSize: '0.58rem', fontWeight: 600 }}>Recommendation: {planResult.recommended_option}</div>
-                          {planResult.submitted_plan.required_mitigations.length > 0 && (
-                            <div style={{ marginTop: '8px' }}>
+
+                          {/* Recommendation badge */}
+                          <div style={{ marginBottom: '8px' }}>
+                            <span style={{
+                              padding: '3px 10px', borderRadius: '999px', fontSize: '0.56rem', fontWeight: 700, textTransform: 'capitalize',
+                              background: planResult.assessment.recommended_option === 'recommended' ? 'rgba(52,211,153,0.15)' : planResult.assessment.recommended_option === 'conditional' ? 'rgba(251,191,36,0.15)' : 'rgba(248,113,113,0.15)',
+                              color:      planResult.assessment.recommended_option === 'recommended' ? '#34d399' : planResult.assessment.recommended_option === 'conditional' ? '#fbbf24' : '#f87171',
+                            }}>
+                              {planResult.assessment.recommended_option.replace(/_/g, ' ')}
+                            </span>
+                          </div>
+
+                          <p style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planResult.assessment.comparison_summary}</p>
+
+                          {/* Required mitigations */}
+                          {(planResult.assessment.mitigated_plan.required_mitigations ?? []).length > 0 && (
+                            <div style={{ marginTop: '6px' }}>
                               <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Required Mitigations</div>
-                              {planResult.submitted_plan.required_mitigations.map((m, i) => <div key={i} style={{ color: 'rgba(251,191,36,0.75)', fontSize: '0.58rem', marginBottom: '2px' }}>· {m}</div>)}
+                              {planResult.assessment.mitigated_plan.required_mitigations!.map((m, i) => (
+                                <div key={i} style={{ color: 'rgba(251,191,36,0.75)', fontSize: '0.58rem', marginBottom: '2px' }}>· {m}</div>
+                              ))}
                             </div>
                           )}
                         </motion.div>

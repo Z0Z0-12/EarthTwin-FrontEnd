@@ -268,13 +268,62 @@ export interface SaveProjectRequest {
 
 // ── Text Planning ─────────────────────────────────────────────────────────────
 
+export interface SuggestedPoint {
+  latitude:  number
+  longitude: number
+  label:     string
+}
+
+export interface LocationContext {
+  label:            string
+  latitude:         number
+  longitude:        number
+  continent_id:     string
+  continent_name:   string
+  baseline_zone_id: string
+  country_code?:    string | null
+  country_name?:    string | null
+  state_name?:      string | null
+}
+
 export interface TextDraftResponse {
-  inferred_type:    string
-  extracted_fields: Record<string, number | string>
-  missing_fields:   string[]
-  confidence:       number
-  assumptions:      string[]
-  planner_summary:  string
+  // Extraction
+  infrastructure_type:           string | null
+  project_type:                  string | null
+  planner_summary:               string
+  confidence:                    number
+  simulation_ready:              boolean
+  missing_fields:                string[]
+  assumptions:                   string[]
+  infrastructure_details:        Record<string, string | number | boolean>
+  footprint_acres:               number | null
+  estimated_daily_vehicle_trips: number | null
+  buildout_years:                number | null
+  // Location resolution
+  resolved_zone_id:              string | null
+  resolved_location_label:       string | null
+  suggested_geometry_points:     SuggestedPoint[]
+  location_context:              LocationContext | null
+}
+
+export interface PlanAssessmentResult {
+  sustainability_score:  number
+  risk_level:            string
+  overall_outlook?:      string
+  top_risks?:            string[]
+  required_mitigations?: string[]
+  summary_text?:         string
+}
+
+export interface TextRunResponse {
+  extraction: TextDraftResponse
+  assessment: {
+    submitted_plan:    PlanAssessmentResult
+    mitigated_plan:    PlanAssessmentResult
+    recommended_option:string
+    comparison_summary:string
+    analysis_document?:Record<string, unknown>
+  }
 }
 
 // ── AI Suggest Improvements ───────────────────────────────────────────────────
@@ -425,19 +474,23 @@ export const generateSimulationReport = async (req: SimulationReportRequest): Pr
 }
 
 export const textPlanDraft = (req: {
-  prompt:           string
-  geometry_points?: GeometryPoint[]
-  site_id?:         string
-  area_id?:         string
+  prompt:          string
+  geometry_points: GeometryPoint[]
+  location?:       { latitude: number; longitude: number; label: string } | null
 }) => post<TextDraftResponse>('/planning/text/draft', req)
 
 export const textPlanRun = (req: {
-  prompt:           string
-  geometry_points?: GeometryPoint[]
-  site_id?:         string
-  area_id?:         string
-  overrides?:       Record<string, number | string>
-}) => post<ProposalAssessmentResponse>('/planning/text/run', req)
+  prompt:                string
+  geometry_points:       GeometryPoint[]
+  mitigation_commitment: MitigationCommitment
+  confirmed_overrides?:  {
+    infrastructure_type?:              string | null
+    infrastructure_details?:           Record<string, number | string | boolean>
+    footprint_acres?:                  number | null
+    estimated_daily_vehicle_trips?:    number | null
+    buildout_years?:                   number | null
+  }
+}) => post<TextRunResponse>('/planning/text/run', req)
 
 export const getAuthMe       = (token: string) => getAuthed<AuthUser>('/auth/me', token)
 export const getMyProjects   = (token: string) =>
