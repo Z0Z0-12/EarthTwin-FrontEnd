@@ -513,7 +513,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [aiReport,       setAiReport]       = useState<SimulationReportResponse | null>(null)
   const [aiLoading,      setAiLoading]      = useState(false)
   const [aiError,        setAiError]        = useState<string | null>(null)
-  const [goalPrompt,     setGoalPrompt]      = useState('')
 
   // ── AI Plan Builder state (Flow 1 — RAG + Gemini) ─────────────────────────
   const [planPrompt,       setPlanPrompt]       = useState('')
@@ -1327,7 +1326,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiReport(null)
     try {
-      const goal = goalPrompt.trim() || 'Improve overall environmental sustainability'
+      const goal = aiQuestion.trim() || 'Improve overall environmental sustainability'
       const payload = await buildAiPayload(goal)
       setAiReport(await generateSimulationReport({
         ...payload,
@@ -1345,9 +1344,19 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     if (!planPrompt.trim()) return
     setPlanLoading(true); setPlanError(null); setPlanDraft(null); setPlanResult(null); setPlanMissingValues({})
     try {
+      let draftGeoPoints = drawPointsRef.current
+      if (draftGeoPoints.length < 2) {
+        const centerLat = searchedLocationRef.current?.lat ?? 0
+        const centerLon = searchedLocationRef.current?.lon ?? 0
+        const offsetDeg = 0.045
+        draftGeoPoints = [
+          { latitude: centerLat, longitude: centerLon - offsetDeg },
+          { latitude: centerLat, longitude: centerLon + offsetDeg },
+        ]
+      }
       const draft = await textPlanDraft({
         prompt:          planPrompt.trim(),
-        geometry_points: drawPointsRef.current,
+        geometry_points: draftGeoPoints,
       })
       setPlanDraft(draft)
 
@@ -1429,10 +1438,24 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     if (!planPrompt.trim() || !planDraft) return
     setPlanLoading(true); setPlanError(null)
     try {
-      // Use suggested points from draft if user hasn't drawn manually
-      const geoPoints = drawPointsRef.current.length > 0
-        ? drawPointsRef.current
-        : planDraft.suggested_geometry_points.map(p => ({ latitude: p.latitude, longitude: p.longitude }))
+      // Priority: user-drawn points → backend suggested points → auto-generated from location center
+      let geoPoints: GeometryPoint[]
+      if (drawPointsRef.current.length >= 2) {
+        geoPoints = drawPointsRef.current
+      } else if (planDraft.suggested_geometry_points.length >= 2) {
+        geoPoints = planDraft.suggested_geometry_points.map(p => ({ latitude: p.latitude, longitude: p.longitude }))
+      } else {
+        // Backend couldn't geocode specific endpoints — generate 2 points around the location center
+        const ctx = planDraft.location_context
+        const centerLat = ctx?.latitude ?? searchedLocationRef.current?.lat ?? 0
+        const centerLon = ctx?.longitude ?? searchedLocationRef.current?.lon ?? 0
+        // Offset ~5km east/west as default start/end (backend just needs a valid route bbox)
+        const offsetDeg = 0.045
+        geoPoints = [
+          { latitude: centerLat, longitude: centerLon - offsetDeg },
+          { latitude: centerLat, longitude: centerLon + offsetDeg },
+        ]
+      }
 
       // Merge known details with user-filled missing values
       const mergedDetails: Record<string, number | string | boolean> = { ...planDraft.infrastructure_details }
@@ -1453,6 +1476,148 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
         },
       })
       setPlanResult(result)
+
+      // ── Render infrastructure on the globe (same visuals as manual Build) ──
+      const viewer = viewerRef.current
+      const infraType = planDraft.infrastructure_type ?? 'road'
+      const ct = CONSTRUCTION_TYPES.find(c => c.id === infraType)
+      const tool: 'line' | 'polygon' = ct?.map_tool ?? (
+        ['road','highway','bridge'].includes(infraType) ? 'line' : 'polygon'
+      )
+      const minPts = tool === 'line' ? 2 : 3
+
+      // Polygon types need 3+ points — auto-generate a square footprint if needed
+      let renderPts: GeometryPoint[] = geoPoints
+      if (tool === 'polygon' && renderPts.length < 3) {
+        const cLon = renderPts.reduce((s, p) => s + p.longitude, 0) / renderPts.length
+        const cLat = renderPts.reduce((s, p) => s + p.latitude,  0) / renderPts.length
+        const areaDetails = planDraft.infrastructure_details?.area_sqkm
+        renderPts = autoGeneratePoints(
+          { area_sqkm: typeof areaDetails === 'number' ? areaDetails : 4 },
+          [cLon, cLat],
+          'polygon'
+        )
+      }
+
+      if (viewer && renderPts.length >= minPts) {
+        clearInfrastructure()
+        const positions = renderPts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude))
+
+        if (infraType === 'bridge') {
+          const p0 = renderPts[0], p1 = renderPts[renderPts.length - 1]
+          const dx = p1.longitude - p0.longitude, dy = p1.latitude - p0.latitude
+          const mag = Math.sqrt(dx * dx + dy * dy) || 1
+          const ox = (-dy / mag) * 0.0016, oy = (dx / mag) * 0.0016
+          const mid = { longitude: (p0.longitude + p1.longitude) / 2, latitude: (p0.latitude + p1.latitude) / 2 }
+          infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 9, clampToGround: true, material: Cesium.Color.fromCssColorString('#e2e8f0').withAlpha(0.96) } }))
+          for (const s of [1, -1] as const) {
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: renderPts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * s, p.latitude + oy * s)), width: 2.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.85) } }))
+          }
+          for (const tp of [p0, mid, p1]) {
+            infraRef.current.push(viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(tp.longitude, tp.latitude), point: { pixelSize: 14, color: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.95), outlineColor: Cesium.Color.WHITE.withAlpha(0.80), outlineWidth: 2, heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY } }))
+          }
+        } else if (infraType === 'road') {
+          const p0 = renderPts[0], p1 = renderPts[renderPts.length - 1]
+          const dx = p1.longitude - p0.longitude, dy = p1.latitude - p0.latitude
+          const mag = Math.sqrt(dx * dx + dy * dy) || 1
+          const ox = (-dy / mag) * 0.0007, oy = (dx / mag) * 0.0007
+          infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 7, clampToGround: true, material: Cesium.Color.fromCssColorString('#475569').withAlpha(0.92) } }))
+          for (const s of [1, -1] as const) {
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: renderPts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * s, p.latitude + oy * s)), width: 1.8, clampToGround: true, material: Cesium.Color.WHITE.withAlpha(0.75) } }))
+          }
+          for (let i = 0; i < renderPts.length - 1; i++) {
+            const a = renderPts[i], b = renderPts[i + 1]
+            for (let d = 0; d < 8; d++) {
+              const t0 = d / 8, t1 = (d + 0.45) / 8
+              infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(a.longitude + (b.longitude - a.longitude) * t0, a.latitude + (b.latitude - a.latitude) * t0), Cesium.Cartesian3.fromDegrees(a.longitude + (b.longitude - a.longitude) * t1, a.latitude + (b.latitude - a.latitude) * t1)], width: 1.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.80) } }))
+            }
+          }
+        } else if (infraType === 'highway') {
+          const p0 = renderPts[0], p1 = renderPts[renderPts.length - 1]
+          const dx = p1.longitude - p0.longitude, dy = p1.latitude - p0.latitude
+          const mag = Math.sqrt(dx * dx + dy * dy) || 1
+          const ox = (-dy / mag), oy = (dx / mag)
+          infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 16, clampToGround: true, material: Cesium.Color.fromCssColorString('#292524').withAlpha(0.90) } }))
+          for (const s of [1, -1] as const) {
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: renderPts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * 0.0022 * s, p.latitude + oy * 0.0022 * s)), width: 2.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#f97316').withAlpha(0.92) } }))
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: renderPts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * 0.0008 * s, p.latitude + oy * 0.0008 * s)), width: 1.2, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.55), dashLength: 24 }) } }))
+          }
+          infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 2, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.85) } }))
+        } else if (infraType === 'building') {
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1e3a5f').withAlpha(0.80), outline: true, outlineColor: Cesium.Color.fromCssColorString('#60a5fa').withAlpha(0.95), outlineWidth: 2.5, height: 0 } }))
+          const lons = renderPts.map(p => p.longitude), lats = renderPts.map(p => p.latitude)
+          const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+          const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+          const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+          for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+            infraRef.current.push(viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(minLon + spanLon / 5 * (c + 1), minLat + spanLat / 5 * (r + 1)), point: { pixelSize: 4, color: Cesium.Color.fromCssColorString('#93c5fd').withAlpha(0.85), heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY } }))
+          }
+        } else if (infraType === 'dam') {
+          const lons = renderPts.map(p => p.longitude), lats = renderPts.map(p => p.latitude)
+          const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+          const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+          const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#0c4a6e').withAlpha(0.55), outline: true, outlineColor: Cesium.Color.fromCssColorString('#7dd3fc').withAlpha(0.60), outlineWidth: 1.5, height: 0 } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon, maxLat), Cesium.Cartesian3.fromDegrees(maxLon, maxLat)], width: 11, clampToGround: true, material: Cesium.Color.fromCssColorString('#94a3b8').withAlpha(0.96) } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon, maxLat), Cesium.Cartesian3.fromDegrees(maxLon, maxLat)], width: 5, clampToGround: true, material: Cesium.Color.fromCssColorString('#e2e8f0').withAlpha(0.88) } }))
+          for (let i = 1; i <= 3; i++) {
+            const lat = maxLat - spanLat * i / 4
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.08, lat), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.08, lat)], width: 1.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.45) } }))
+          }
+        } else if (infraType === 'airport') {
+          const lons = renderPts.map(p => p.longitude), lats = renderPts.map(p => p.latitude)
+          const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+          const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+          const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+          const cLon2 = (minLon + maxLon) / 2, cLat2 = (minLat + maxLat) / 2
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1e293b').withAlpha(0.82), outline: true, outlineColor: Cesium.Color.fromCssColorString('#cbd5e1').withAlpha(0.65), outlineWidth: 2, height: 0 } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.06, cLat2), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.06, cLat2)], width: 9, clampToGround: true, material: Cesium.Color.fromCssColorString('#334155').withAlpha(0.95) } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.06, cLat2), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.06, cLat2)], width: 2, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.70), dashLength: 20 }) } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(cLon2 + spanLon * 0.12, minLat + spanLat * 0.08), Cesium.Cartesian3.fromDegrees(cLon2 + spanLon * 0.12, maxLat - spanLat * 0.08)], width: 7, clampToGround: true, material: Cesium.Color.fromCssColorString('#334155').withAlpha(0.90) } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(cLon2 + spanLon * 0.12, minLat + spanLat * 0.08), Cesium.Cartesian3.fromDegrees(cLon2 + spanLon * 0.12, maxLat - spanLat * 0.08)], width: 1.5, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.65), dashLength: 18 }) } }))
+          for (let d = 1; d <= 4; d++) {
+            const lon2 = minLon + spanLon * (d / 5)
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(lon2, cLat2 - spanLat * 0.04), Cesium.Cartesian3.fromDegrees(lon2, cLat2 + spanLat * 0.04)], width: 2.5, clampToGround: true, material: Cesium.Color.WHITE.withAlpha(0.65) } }))
+          }
+        } else if (infraType === 'solar_farm') {
+          const lons = renderPts.map(p => p.longitude), lats = renderPts.map(p => p.latitude)
+          const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+          const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+          const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1c1917').withAlpha(0.78), outline: true, outlineColor: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.80), outlineWidth: 2, height: 0 } }))
+          for (let r = 0; r < 7; r++) {
+            const lat2 = minLat + (spanLat / 8) * (r + 1)
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.04, lat2), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.04, lat2)], width: 3, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.65) } }))
+          }
+          for (let c = 1; c <= 3; c++) {
+            const lon2 = minLon + (spanLon / 4) * c
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(lon2, minLat + spanLat * 0.06), Cesium.Cartesian3.fromDegrees(lon2, maxLat - spanLat * 0.06)], width: 1, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.28) } }))
+          }
+        } else {
+          // Industrial / fallback
+          const lons = renderPts.map(p => p.longitude), lats = renderPts.map(p => p.latitude)
+          const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+          const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+          const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#3b0000').withAlpha(0.72), outline: true, outlineColor: Cesium.Color.fromCssColorString('#f87171').withAlpha(0.90), outlineWidth: 2.5, height: 0 } }))
+          for (const [cr, cc] of [[0, 0], [0, 1], [1, 0], [1, 1]] as [number, number][]) {
+            const bLon = minLon + spanLon * (0.10 + cc * 0.46)
+            const bLat = minLat + spanLat * (0.12 + cr * 0.46)
+            infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy([Cesium.Cartesian3.fromDegrees(bLon, bLat), Cesium.Cartesian3.fromDegrees(bLon + spanLon * 0.36, bLat), Cesium.Cartesian3.fromDegrees(bLon + spanLon * 0.36, bLat + spanLat * 0.32), Cesium.Cartesian3.fromDegrees(bLon, bLat + spanLat * 0.32)]), material: Cesium.Color.fromCssColorString('#7f1d1d').withAlpha(0.85), outline: true, outlineColor: Cesium.Color.fromCssColorString('#f87171').withAlpha(0.70), outlineWidth: 1.5, height: 0 } }))
+          }
+        }
+
+        // Fly camera to the built infrastructure
+        const avgLon = renderPts.reduce((s, p) => s + p.longitude, 0) / renderPts.length
+        const avgLat = renderPts.reduce((s, p) => s + p.latitude,  0) / renderPts.length
+        const spanM = tool === 'line' ? computeLineLengthM(renderPts) : Math.sqrt(computePolygonAreaSqM(renderPts))
+        const altitude = Math.max(5_000, Math.min(80_000, spanM * 0.6))
+        viewer.camera.flyTo({
+          destination: Cesium.Cartesian3.fromDegrees(avgLon, avgLat, altitude),
+          orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+          duration: 2.5,
+        })
+      }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : ''
       if (msg.includes('422')) setPlanError('Missing required fields — please fill in all fields above.')
@@ -1891,9 +2056,13 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                               <span style={{ color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600 }}>
                                 {planDraft.resolved_location_label ?? planDraft.location_context?.label}
                               </span>
-                              {planDraft.suggested_geometry_points.length > 0 && (
+                              {planDraft.suggested_geometry_points.length >= 2 ? (
                                 <span style={{ color: 'rgba(255,165,0,0.70)', fontSize: '0.56rem' }}>
-                                  · {planDraft.suggested_geometry_points.length} point{planDraft.suggested_geometry_points.length > 1 ? 's' : ''} placed on map
+                                  · {planDraft.suggested_geometry_points.length} points placed on map
+                                </span>
+                              ) : (
+                                <span style={{ color: 'rgba(251,191,36,0.60)', fontSize: '0.56rem' }}>
+                                  · draw route on map for precision
                                 </span>
                               )}
                             </div>
@@ -1975,65 +2144,85 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                       )}
 
                       {/* Assessment result */}
-                      {planResult && (
-                        <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
-                          style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.22)', borderRadius: '10px' }}>
-                          <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '8px' }}>Assessment Result</div>
-
-                          {/* Score comparison */}
-                          <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
-                            <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
-                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.53rem', marginBottom: '4px' }}>Without Mitigation</div>
-                              <div style={{ color: '#f87171', fontSize: '0.92rem', fontWeight: 700 }}>{planResult.assessment.submitted_plan.sustainability_score.toFixed(0)}</div>
-                              <div style={{ color: 'rgba(255,255,255,0.30)', fontSize: '0.52rem', marginTop: '2px' }}>{planResult.assessment.submitted_plan.risk_level}</div>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', color: 'rgba(255,255,255,0.25)', fontSize: '0.80rem' }}>→</div>
-                            <div style={{ flex: 1, padding: '8px', background: 'rgba(52,211,153,0.06)', borderRadius: '8px', textAlign: 'center' }}>
-                              <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.53rem', marginBottom: '4px' }}>With Mitigation</div>
-                              <div style={{ color: '#34d399', fontSize: '0.92rem', fontWeight: 700 }}>{planResult.assessment.mitigated_plan.sustainability_score.toFixed(0)}</div>
-                              <div style={{ color: 'rgba(52,211,153,0.45)', fontSize: '0.52rem', marginTop: '2px' }}>{planResult.assessment.mitigated_plan.risk_level}</div>
-                            </div>
+                      {planResult && (() => {
+                        const sub = planResult.assessment?.submitted_plan
+                        const mit = planResult.assessment?.mitigated_plan
+                        const rec = planResult.assessment?.recommended_option
+                        if (!sub || !mit) return (
+                          <div style={{ margin: '10px 0', padding: '10px 12px', background: 'rgba(251,191,36,0.06)', border: '1px solid rgba(251,191,36,0.20)', borderRadius: '8px', color: 'rgba(251,191,36,0.80)', fontSize: '0.60rem' }}>
+                            Simulation complete — assessment data unavailable. Try again or adjust your prompt.
                           </div>
+                        )
+                        return (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.22)', borderRadius: '10px' }}>
+                            <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '8px' }}>Assessment Result</div>
 
-                          {/* Recommendation badge */}
-                          <div style={{ marginBottom: '8px' }}>
-                            <span style={{
-                              padding: '3px 10px', borderRadius: '999px', fontSize: '0.56rem', fontWeight: 700, textTransform: 'capitalize',
-                              background: planResult.assessment.recommended_option === 'recommended' ? 'rgba(52,211,153,0.15)' : planResult.assessment.recommended_option === 'conditional' ? 'rgba(251,191,36,0.15)' : 'rgba(248,113,113,0.15)',
-                              color:      planResult.assessment.recommended_option === 'recommended' ? '#34d399' : planResult.assessment.recommended_option === 'conditional' ? '#fbbf24' : '#f87171',
-                            }}>
-                              {planResult.assessment.recommended_option.replace(/_/g, ' ')}
-                            </span>
-                          </div>
-
-                          <p style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planResult.assessment.comparison_summary}</p>
-
-                          {/* Required mitigations */}
-                          {(planResult.assessment.mitigated_plan.required_mitigations ?? []).length > 0 && (
-                            <div style={{ marginTop: '6px' }}>
-                              <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Required Mitigations</div>
-                              {planResult.assessment.mitigated_plan.required_mitigations!.map((m, i) => (
-                                <div key={i} style={{ color: 'rgba(251,191,36,0.75)', fontSize: '0.58rem', marginBottom: '2px' }}>· {m}</div>
-                              ))}
+                            {/* Score comparison */}
+                            <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                              <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
+                                <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.53rem', marginBottom: '4px' }}>Without Mitigation</div>
+                                <div style={{ color: '#f87171', fontSize: '0.92rem', fontWeight: 700 }}>{(sub.sustainability_score ?? 0).toFixed(0)}</div>
+                                <div style={{ color: 'rgba(255,255,255,0.30)', fontSize: '0.52rem', marginTop: '2px' }}>{sub.risk_level ?? '—'}</div>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', color: 'rgba(255,255,255,0.25)', fontSize: '0.80rem' }}>→</div>
+                              <div style={{ flex: 1, padding: '8px', background: 'rgba(52,211,153,0.06)', borderRadius: '8px', textAlign: 'center' }}>
+                                <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.53rem', marginBottom: '4px' }}>With Mitigation</div>
+                                <div style={{ color: '#34d399', fontSize: '0.92rem', fontWeight: 700 }}>{(mit.sustainability_score ?? 0).toFixed(0)}</div>
+                                <div style={{ color: 'rgba(52,211,153,0.45)', fontSize: '0.52rem', marginTop: '2px' }}>{mit.risk_level ?? '—'}</div>
+                              </div>
                             </div>
-                          )}
-                        </motion.div>
-                      )}
+
+                            {/* Recommendation badge */}
+                            {rec && (
+                              <div style={{ marginBottom: '8px' }}>
+                                <span style={{
+                                  padding: '3px 10px', borderRadius: '999px', fontSize: '0.56rem', fontWeight: 700, textTransform: 'capitalize',
+                                  background: rec === 'recommended' ? 'rgba(52,211,153,0.15)' : rec === 'conditional' ? 'rgba(251,191,36,0.15)' : 'rgba(248,113,113,0.15)',
+                                  color:      rec === 'recommended' ? '#34d399' : rec === 'conditional' ? '#fbbf24' : '#f87171',
+                                }}>
+                                  {rec.replace(/_/g, ' ')}
+                                </span>
+                              </div>
+                            )}
+
+                            {planResult.assessment?.comparison_summary && (
+                              <p style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planResult.assessment.comparison_summary}</p>
+                            )}
+
+                            {/* Required mitigations */}
+                            {(mit.required_mitigations ?? []).length > 0 && (
+                              <div style={{ marginTop: '6px' }}>
+                                <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Required Mitigations</div>
+                                {mit.required_mitigations!.map((m, i) => (
+                                  <div key={i} style={{ color: 'rgba(251,191,36,0.75)', fontSize: '0.58rem', marginBottom: '2px' }}>· {m}</div>
+                                ))}
+                              </div>
+                            )}
+                          </motion.div>
+                        )
+                      })()}
 
                       {planError && <div style={{ color: '#f87171', fontSize: '0.60rem', marginBottom: '10px' }}>{planError}</div>}
 
                       <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '12px 0' }} />
 
-                      {/* ── Flow 2: Goal-based simulation ──────────────────── */}
+                      {/* ── Flow 2 + Zone Explainer — shared prompt ─────────── */}
                       <div style={{ marginBottom: '14px' }}>
-                        <div style={{ color: 'rgba(167,139,250,0.55)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ Goal-Based Simulation</div>
-                        <textarea
-                          value={goalPrompt}
-                          onChange={e => setGoalPrompt(e.target.value)}
-                          placeholder={'e.g. "Reduce pollution by 30% in 5 years"'}
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ Ask AI About This Zone</div>
+                        <textarea value={aiQuestion} onChange={e => setAiQuestion(e.target.value)}
+                          placeholder={'e.g. "Reduce pollution by 30% in 5 years" or "What are the main risks here?"'}
                           rows={2}
-                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(167,139,250,0.04)', border: '1px solid rgba(167,139,250,0.18)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
+                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)', color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
                         />
+                        <div style={{ display: 'flex', gap: '6px', marginBottom: '6px' }}>
+                          <button onClick={handleExplainZone} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
+                            {aiLoading && !aiSuggestions ? 'Thinking…' : '✦ Explain'}
+                          </button>
+                          <button onClick={handleSuggestImprovements} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)', color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
+                            {aiLoading && !aiExplanation ? 'Thinking…' : '⟳ Suggest'}
+                          </button>
+                        </div>
                         <button onClick={handleGenerateReport} disabled={aiLoading || !zone}
                           style={{ width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.28)', color: 'rgba(167,139,250,0.90)', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: aiLoading || !zone ? 0.55 : 1 }}>
                           {aiLoading && !aiExplanation && !aiSuggestions ? 'Generating…' : '⬡ Simulate & Generate Report'}
@@ -2059,26 +2248,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                             )}
                           </motion.div>
                         )}
-                      </div>
-
-                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
-
-                      {/* ── Zone Explainer ─────────────────────────────────── */}
-                      <div style={{ marginBottom: '14px' }}>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ Ask AI About This Zone</div>
-                        <textarea value={aiQuestion} onChange={e => setAiQuestion(e.target.value)}
-                          placeholder="What are the main risks here? How can we improve sustainability?"
-                          rows={2}
-                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)', color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
-                        />
-                        <div style={{ display: 'flex', gap: '6px' }}>
-                          <button onClick={handleExplainZone} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
-                            {aiLoading && !aiSuggestions ? 'Thinking…' : '✦ Explain'}
-                          </button>
-                          <button onClick={handleSuggestImprovements} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)', color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
-                            {aiLoading && !aiExplanation ? 'Thinking…' : '⟳ Suggest'}
-                          </button>
-                        </div>
                         {aiExplanation && (
                           <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
                             style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(144,224,239,0.05)', border: '1px solid rgba(144,224,239,0.12)', borderRadius: '8px' }}>
