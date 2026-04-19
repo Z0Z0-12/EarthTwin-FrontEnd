@@ -49,6 +49,18 @@ const ZONE_GEO: Record<string, [number, number]> = {
   central_europe:      [ 15.0,  50.0],
   south_asia_plains:   [ 80.0,  25.0],
   pacific_ocean_zone:  [-150.0,  0.0],
+  // 7-continent global baseline (new backend — prefix: continent_)
+  continent_africa:        [ 20.0,   0.0],
+  continent_antarctica:    [  0.0, -80.0],
+  continent_asia:          [100.0,  45.0],
+  continent_europe:        [ 15.0,  52.0],
+  continent_north_america: [-100.0, 48.0],
+  continent_oceania:       [140.0, -25.0],
+  continent_south_america: [-60.0, -15.0],
+}
+
+const ZONE_DISPLAY_NAME: Record<string, string> = {
+  continent_oceania: 'Australia',
 }
 
 // Illinois Calumet site centre — where the camera starts for planning view
@@ -232,6 +244,41 @@ function computeLocalGeometry(points: GeometryPoint[], tool: 'line' | 'polygon')
   return null
 }
 
+
+// Auto-generate synthetic globe points from slider params + zone centre
+function autoGeneratePoints(
+  params: Record<string, number>,
+  center: [number, number],
+  tool: 'line' | 'polygon',
+): GeometryPoint[] {
+  const [lon, lat] = center
+  const latDegPerM = 1 / 111_320
+  const lonDegPerM = 1 / (111_320 * Math.cos((lat * Math.PI) / 180))
+
+  if (tool === 'line') {
+    const lengthM = params.length_km != null ? params.length_km * 1_000
+                  : params.length_m  != null ? params.length_m
+                  : 50_000
+    const half = (lengthM / 2) * lonDegPerM
+    return [
+      { longitude: lon - half, latitude: lat },
+      { longitude: lon + half, latitude: lat },
+    ]
+  }
+
+  const areaSqM = params.area_sqkm != null ? params.area_sqkm * 1_000_000
+                : params.area_sqm  != null ? params.area_sqm
+                : 1_000_000
+  const side    = Math.sqrt(areaSqM)
+  const hLat    = (side / 2) * latDegPerM
+  const hLon    = (side / 2) * lonDegPerM
+  return [
+    { longitude: lon - hLon, latitude: lat - hLat },
+    { longitude: lon + hLon, latitude: lat - hLat },
+    { longitude: lon + hLon, latitude: lat + hLat },
+    { longitude: lon - hLon, latitude: lat + hLat },
+  ]
+}
 
 // ── Zone overlay helpers ──────────────────────────────────────────────────────
 
@@ -668,17 +715,84 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   // ── Build simulation (always works — uses local mock, no backend required) ──
   const handleBuild = useCallback(async () => {
     setIsBuilding(true); setBuildResult(null)
+
+    // Capture drawn geometry BEFORE cancelDraw wipes preview entities
+    const drawnPts = [...drawPointsRef.current]
+
     await new Promise(r => setTimeout(r, 700))
     const br = computeMockBuildResult(activeBuildType, buildParams, buildDuration)
     setBuildResult(br)
     cancelDraw()
+
+    const viewer   = viewerRef.current
+    const ct       = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+    const inferredTool: 'line' | 'polygon' = ct?.map_tool === 'polygon' ? 'polygon' : 'line'
+    const minPts   = inferredTool === 'line' ? 2 : 3
+
+    // Use drawn points if available; otherwise auto-generate from slider values
+    const zoneCenter = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+    const pts = drawnPts.length >= minPts
+      ? drawnPts
+      : autoGeneratePoints(buildParams, zoneCenter, inferredTool)
+
+    const hasDrawnGeometry = pts.length >= minPts
+
+    // Render permanent infrastructure on the globe
+    if (viewer && hasDrawnGeometry) {
+      clearInfrastructure()
+      const positions = pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude))
+
+      if (inferredTool === 'line') {
+        const lineColor = activeBuildType === 'highway' ? '#f97316'
+                        : activeBuildType === 'bridge'  ? '#a78bfa'
+                        : '#94a3b8'  // road = grey
+        const lineWidth = activeBuildType === 'highway' ? 7 : activeBuildType === 'bridge' ? 5 : 4
+        infraRef.current.push(viewer.entities.add({
+          polyline: {
+            positions,
+            width: lineWidth,
+            clampToGround: true,
+            material: Cesium.Color.fromCssColorString(lineColor).withAlpha(0.95),
+          },
+        }))
+      } else {
+        const fillColor = activeBuildType === 'solar_farm'  ? '#fbbf24'
+                        : activeBuildType === 'building'    ? '#60a5fa'
+                        : activeBuildType === 'airport'     ? '#e2e8f0'
+                        : activeBuildType === 'dam'         ? '#94a3b8'
+                        : '#f87171'  // industrial
+        infraRef.current.push(viewer.entities.add({
+          polygon: {
+            hierarchy: new Cesium.PolygonHierarchy(positions),
+            material: Cesium.Color.fromCssColorString(fillColor).withAlpha(0.50),
+            outline: true,
+            outlineColor: Cesium.Color.fromCssColorString(fillColor).withAlpha(0.95),
+            outlineWidth: 2,
+            height: 0,
+          },
+        }))
+      }
+
+      // Fly camera DOWN to the built infrastructure — close enough to see it clearly
+      const avgLon = pts.reduce((s, p) => s + p.longitude, 0) / pts.length
+      const avgLat = pts.reduce((s, p) => s + p.latitude,  0) / pts.length
+      // Keep altitude low: entire shape fills the viewport without being too close
+      const spanM = inferredTool === 'line' ? computeLineLengthM(pts) : Math.sqrt(computePolygonAreaSqM(pts))
+      const altitude = Math.max(5_000, Math.min(80_000, spanM * 0.6))
+      viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(avgLon, avgLat, altitude),
+        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+        duration: 2.5,
+      })
+    }
+
     // Globe overlay on selected zone (if any)
     const zoneId = selectedZone?.zone.zone_id
     if (zoneId && ZONE_GEO[zoneId]) {
       addZoneOverlay(zoneId, br.delta_sustainability, br.delta_biodiversity, br.delta_temperature)
     }
     setIsBuilding(false)
-  }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, addZoneOverlay])
+  }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, clearInfrastructure, addZoneOverlay])
 
   // ── Zone selection ─────────────────────────────────────────────────────────
   const handleZoneSelect = useCallback(async (zoneId: string) => {
@@ -686,10 +800,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     clearOverlay(); clearInfrastructure(); setBuildResult(null)
     setAiExplanation(null); setAiSuggestions(null); setAiReport(null); setAiQuestion('')
 
+    const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
     const geo = ZONE_GEO[zoneId]
     if (geo && viewerRef.current) {
+      const altitude = CONTINENT_IDS.has(zoneId) ? 13_000_000 : 7_500_000
       viewerRef.current.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], 7_500_000),
+        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], altitude),
         orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
         duration: 2.2,
       })
@@ -928,7 +1044,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '3px' }}>
-                    <span style={{ color: 'rgba(255,255,255,0.85)', fontSize: '0.68rem', fontWeight: 600 }}>{z.name}</span>
+                    <span style={{ color: 'rgba(255,255,255,0.85)', fontSize: '0.68rem', fontWeight: 600 }}>{ZONE_DISPLAY_NAME[z.zone_id] ?? z.name}</span>
                     <RiskBadge level={z.risk_level} />
                   </div>
                   <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem' }}>
