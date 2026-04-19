@@ -1,5 +1,3 @@
-const navLinks = ['About', 'Services', 'Work', 'Contact']
-
 export default function Navbar() {
   return (
     <nav
@@ -25,29 +23,6 @@ export default function Navbar() {
       >
         FORGE
       </a>
-
-      {/* Links */}
-      <ul className="flex items-center gap-8" style={{ listStyle: 'none' }}>
-        {navLinks.map((link) => (
-          <li key={link}>
-            <a
-              href={`#${link.toLowerCase()}`}
-              style={{
-                color: 'rgba(255,255,255,0.70)',
-                fontSize: '0.875rem',
-                textDecoration: 'none',
-                transition: 'color 0.2s',
-                fontWeight: 500,
-                letterSpacing: '0.02em',
-              }}
-              onMouseEnter={e => (e.currentTarget.style.color = '#ffffff')}
-              onMouseLeave={e => (e.currentTarget.style.color = 'rgba(255,255,255,0.70)')}
-            >
-              {link}
-            </a>
-          </li>
-        ))}
-      </ul>
 
       {/* Auth buttons */}
       <div className="flex items-center gap-3">
