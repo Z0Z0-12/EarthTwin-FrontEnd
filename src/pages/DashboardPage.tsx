@@ -3,17 +3,20 @@ import { motion, AnimatePresence } from 'framer-motion'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
 import {
-  getWorld, getZone, resetWorld,
+  getWorld, getZone, resetWorld, applyAction,
   explainZone, suggestImprovements, generateSimulationReport,
   generateProjectReport, getAuthMe, getMyProjects, saveMyProject,
+  textPlanDraft, textPlanRun,
   type WorldState, type ZoneDetailResponse,
   type ApplyActionResponse, type RiskLevel,
   type GeometryPoint, type GeometryResolveResponse,
   type AIExplainResponse, type SuggestImprovementsResponse,
   type SimulationReportResponse, type MyProject, type AuthUser,
+  type TextDraftResponse, type ProposalAssessmentResponse,
 } from '@/api/earthTwin'
 import { useAuth } from '@/auth/AuthProvider'
 import { isSupabaseConfigured } from '@/lib/supabase'
+import LocationSearch, { type LocationResult } from '@/components/ui/LocationSearch'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -405,6 +408,55 @@ function RiskBadge({ level }: { level: string }) {
 }
 
 
+// ── Find the world zone whose centroid is closest to a lat/lon ───────────────
+function findNearestZoneId(lat: number, lon: number, zoneIds: string[]): string | null {
+  let bestId:   string | null = null
+  let bestDist  = Infinity
+  for (const id of zoneIds) {
+    const geo = ZONE_GEO[id]
+    if (!geo) continue
+    const dLat = lat - geo[1]
+    const dLon = lon - geo[0]
+    const dist = dLat * dLat + dLon * dLon
+    if (dist < bestDist) { bestDist = dist; bestId = id }
+  }
+  return bestId
+}
+
+// ── Search altitude: zoom distance keyed on Nominatim type/class ─────────────
+function resolveSearchAltitude(type: string, cls: string): number {
+  // Tiny landmarks — statues, museums, parks, cafes, etc.
+  if (cls === 'tourism' || cls === 'historic')         return 1_500
+  if (cls === 'amenity')                               return 1_200
+  if (cls === 'leisure' || type === 'park')            return 3_500
+
+  // Neighbourhoods & suburbs
+  if (type === 'suburb' || type === 'neighbourhood' || type === 'quarter') return 15_000
+
+  // Towns & villages
+  if (type === 'village' || type === 'hamlet')         return 25_000
+  if (type === 'town')                                 return 55_000
+
+  // Cities
+  if (type === 'city')                                 return 120_000
+
+  // States, provinces, regions
+  if (type === 'state' || type === 'region' || type === 'county') return 800_000
+
+  // Countries
+  if (type === 'country')                              return 4_000_000
+  if (cls === 'boundary' && type === 'administrative') return 2_500_000
+
+  // Large natural features
+  if (type === 'sea' || type === 'ocean' || type === 'bay') return 2_000_000
+  if (type === 'river' || cls === 'waterway')          return 400_000
+  if (type === 'peak' || type === 'volcano')           return 30_000
+  if (cls === 'natural')                               return 250_000
+
+  // Default — continent-scale
+  return 1_200_000
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 
 export default function DashboardPage({ onBack }: { onBack: () => void }) {
@@ -414,6 +466,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const entityMapRef = useRef<Record<string, Cesium.Entity>>({})
   const overlayRef   = useRef<Cesium.Entity[]>([])
   const infraRef     = useRef<Cesium.Entity[]>([])
+
+  // ── Searched location (from top-bar LocationSearch) ──────────────────────
+  const [searchedLocation, setSearchedLocation] = useState<{ label: string; lat: number; lon: number } | null>(null)
+  const searchedLocationRef = useRef<{ lat: number; lon: number } | null>(null)
 
   // ── Draw-on-map refs (stable across renders, no stale closure in Cesium callbacks) ──
   const drawModeRef       = useRef(false)
@@ -457,6 +513,16 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [aiReport,       setAiReport]       = useState<SimulationReportResponse | null>(null)
   const [aiLoading,      setAiLoading]      = useState(false)
   const [aiError,        setAiError]        = useState<string | null>(null)
+  const [goalPrompt,     setGoalPrompt]      = useState('')
+
+  // ── AI Plan Builder state (Flow 1 — RAG + Gemini) ─────────────────────────
+  const [planPrompt,    setPlanPrompt]    = useState('')
+  const [planDraft,     setPlanDraft]     = useState<TextDraftResponse | null>(null)
+  const [planOverrides, setPlanOverrides] = useState<Record<string, string>>({})
+  const [planResult,    setPlanResult]    = useState<ProposalAssessmentResponse | null>(null)
+  const [planLoading,   setPlanLoading]   = useState(false)
+  const [planError,     setPlanError]     = useState<string | null>(null)
+  const [projectReportUrls, setProjectReportUrls] = useState<Record<string, string>>({})
 
   // ── Build / infrastructure state ──────────────────────────────────────────
   const [activeBuildType, setActiveBuildType] = useState(CONSTRUCTION_TYPES[0].id)
@@ -664,7 +730,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       if (!Cesium.defined(picked) || !picked.id) return
       const entity = picked.id as Cesium.Entity
       const zoneId = Object.entries(entityMapRef.current).find(([, e]) => e === entity)?.[0]
-      if (zoneId) handleZoneSelect(zoneId)
+      if (zoneId) {
+        // Manual globe click — clear searched location so builds use zone centroid
+        setSearchedLocation(null)
+        searchedLocationRef.current = null
+        handleZoneSelect(zoneId)
+      }
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
     return () => handler.destroy()
@@ -765,9 +836,14 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     drawModeRef.current = true; setDrawPhase('placing'); setResolveResult(null)
     const viewer = viewerRef.current
     if (viewer) {
-      const geo = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+      const sl = searchedLocationRef.current
+      const geo: [number, number] = sl
+        ? [sl.lon, sl.lat]
+        : selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+      // City-level altitude when at a searched location; continent altitude otherwise
+      const alt = sl ? 50_000 : 400_000
       viewer.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], 400_000),
+        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], alt),
         orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 }, duration: 2.0,
       })
     }
@@ -791,7 +867,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     const minPts   = inferredTool === 'line' ? 2 : 3
 
     // Use drawn points if available; otherwise auto-generate from slider values
-    const zoneCenter = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+    const sl = searchedLocationRef.current
+    const zoneCenter: [number, number] = sl
+      ? [sl.lon, sl.lat]
+      : selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
     const pts = drawnPts.length >= minPts
       ? drawnPts
       : autoGeneratePoints(buildParams, zoneCenter, inferredTool)
@@ -995,20 +1074,22 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, clearInfrastructure, addZoneOverlay])
 
   // ── Zone selection ─────────────────────────────────────────────────────────
-  const handleZoneSelect = useCallback(async (zoneId: string) => {
+  const handleZoneSelect = useCallback(async (zoneId: string, opts?: { noFly?: boolean }) => {
     setSelectedZone(null); setApplyResult(null); setActiveTab('metrics')
     clearOverlay(); clearInfrastructure(); setBuildResult(null)
     setAiExplanation(null); setAiSuggestions(null); setAiReport(null); setAiQuestion('')
 
-    const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
-    const geo = ZONE_GEO[zoneId]
-    if (geo && viewerRef.current) {
-      const altitude = CONTINENT_IDS.has(zoneId) ? 13_000_000 : 7_500_000
-      viewerRef.current.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], altitude),
-        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
-        duration: 2.2,
-      })
+    if (!opts?.noFly) {
+      const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
+      const geo = ZONE_GEO[zoneId]
+      if (geo && viewerRef.current) {
+        const altitude = CONTINENT_IDS.has(zoneId) ? 13_000_000 : 7_500_000
+        viewerRef.current.camera.flyTo({
+          destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], altitude),
+          orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+          duration: 2.2,
+        })
+      }
     }
 
     try {
@@ -1089,29 +1170,49 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     setSavingProject(true); setSavedSuccess(false)
     try {
       const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+      const sl = searchedLocationRef.current
+      const zoneGeo = selectedZone ? ZONE_GEO[selectedZone.zone.zone_id] : null
+      const saveLoc = sl ? { latitude: sl.lat, longitude: sl.lon }
+        : zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined
+      const saveName = searchedLocation
+        ? `${ct?.name ?? activeBuildType} — ${searchedLocation.label}`
+        : `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`
       await saveMyProject({
-        name: `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`,
+        name: saveName,
         infrastructure_type: activeBuildType,
         zone_id: selectedZone?.zone.zone_id,
+        location: saveLoc,
+        mitigation_commitment: 'medium',
         simulation_result: buildResult as unknown as Record<string, unknown>,
+        text_planning: planDraft ? {
+          original_prompt:  planPrompt,
+          planner_summary:  planDraft.planner_summary,
+          inferred_type:    planDraft.inferred_type,
+          assumptions:      planDraft.assumptions,
+          missing_fields:   planDraft.missing_fields,
+          overrides_used:   Object.keys(planOverrides).length > 0,
+        } : undefined,
       }, authToken)
       setSavedSuccess(true)
       setTimeout(() => setSavedSuccess(false), 3000)
+      getMyProjects(authToken).then(setMyProjects).catch(() => {})
     } catch { /* silently ignore */ }
     finally { setSavingProject(false) }
   }
 
   const handleProjectReportGenerate = async (projectId: string) => {
     if (!authToken) return
-    setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Generating report…' }))
+    setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Generating…' }))
     try {
       const report = await generateProjectReport(projectId, authToken)
-      setProjectReportStatus(prev => ({
-        ...prev,
-        [projectId]: report.pdf_url ? 'PDF report ready' : report.status ?? 'Report generated',
-      }))
+      if (report.pdf_url) {
+        setProjectReportUrls(prev => ({ ...prev, [projectId]: report.pdf_url! }))
+        setProjectReportStatus(prev => ({ ...prev, [projectId]: 'PDF ready' }))
+      } else {
+        setProjectReportStatus(prev => ({ ...prev, [projectId]: report.status ?? 'Report generated' }))
+      }
     } catch {
-      setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Report generation failed' }))
+      setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Failed — retry' }))
     }
   }
 
@@ -1126,25 +1227,123 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     finally { setAiLoading(false) }
   }
 
+  // ── Location search ────────────────────────────────────────────────────────
+  const handleLocationSelect = useCallback((result: LocationResult) => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+
+    // Store so build/draw functions place infrastructure here, not at zone centroid
+    const loc = { lat: result.latitude, lon: result.longitude, label: result.label }
+    setSearchedLocation(loc)
+    searchedLocationRef.current = { lat: result.latitude, lon: result.longitude }
+
+    const altitude = resolveSearchAltitude(result.type, result.cls)
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(result.longitude, result.latitude, altitude),
+      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+      duration: 2.4,
+      easingFunction: Cesium.EasingFunction.QUINTIC_IN_OUT,
+    })
+
+    // Auto-open the nearest zone panel so the user can build at this location
+    setWorld(prev => {
+      if (!prev) return prev
+      const ids = prev.zones.map(z => z.zone_id)
+      const nearest = findNearestZoneId(result.latitude, result.longitude, ids)
+      if (nearest) handleZoneSelect(nearest, { noFly: true })
+      return prev
+    })
+  }, [handleZoneSelect])
+
+  // Builds the shared metrics payload needed by both suggest-improvements and simulation/report
+  const buildAiPayload = async (goal: string) => {
+    if (!zone || !selectedZone) throw new Error('No zone selected')
+    const zoneState = selectedZone.zone
+    const defaultAction = { action_type: 'reforestation', intensity: 0.7, duration_years: 10 }
+    const simResult = await applyAction(zone.zone_id, defaultAction.action_type, defaultAction.intensity, defaultAction.duration_years)
+    const initialMetrics: Record<string, number> = {
+      tree_cover:          zoneState.tree_cover,
+      biodiversity_score:  zoneState.biodiversity_score,
+      pollution_level:     zoneState.pollution_level,
+      temperature:         zoneState.temperature,
+      ecosystem_health:    zoneState.ecosystem_health,
+      sustainability_score:zoneState.sustainability_score,
+    }
+    const finalMetrics: Record<string, number> = {
+      tree_cover:          simResult.after.tree_cover,
+      biodiversity_score:  simResult.after.biodiversity_score,
+      pollution_level:     simResult.after.pollution_level,
+      temperature:         simResult.after.temperature,
+      ecosystem_health:    simResult.after.ecosystem_health,
+      sustainability_score:simResult.after.sustainability_score,
+    }
+    return {
+      zone_id:             zone.zone_id,
+      goal,
+      zone_name:           zoneState.name,
+      actions:             [defaultAction],
+      initial_metrics:     initialMetrics,
+      final_metrics:       finalMetrics,
+      projection_years:    10,
+      sustainability_score:simResult.after.sustainability_score,
+      overall_outlook:     simResult.summary_text ?? 'Positive outlook with sustained effort',
+    }
+  }
+
   const handleSuggestImprovements = async () => {
-    if (!zone) return
+    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiSuggestions(null)
-    try { setAiSuggestions(await suggestImprovements(zone.zone_id)) }
-    catch { setAiError('Suggestions unavailable — try again.') }
+    try {
+      const goal = aiQuestion.trim() || 'Suggest improvements to boost sustainability'
+      const payload = await buildAiPayload(goal)
+      setAiSuggestions(await suggestImprovements(payload))
+    } catch { setAiError('Suggestions unavailable — try again.') }
     finally { setAiLoading(false) }
   }
 
   const handleGenerateReport = async () => {
-    if (!zone) return
+    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiReport(null)
     try {
+      const goal = goalPrompt.trim() || 'Improve overall environmental sustainability'
+      const payload = await buildAiPayload(goal)
       setAiReport(await generateSimulationReport({
-        zone_id: zone.zone_id,
-        simulation_result: applyResult as unknown as Record<string, unknown> | undefined,
-        action_applied: applyResult?.requested_action_type,
+        ...payload,
+        actions: payload.actions.map(a => `${a.action_type} (intensity ${a.intensity}, ${a.duration_years}yr)`),
       }))
-    } catch { setAiError('Report generation failed — try again.') }
-    finally { setAiLoading(false) }
+    } catch (e) {
+      setAiError(e instanceof Error ? e.message : 'Report generation failed — try again.')
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  // ── AI Plan Builder handlers (Flow 1 — RAG + Gemini) ──────────────────────
+  const handlePlanDraft = async () => {
+    if (!planPrompt.trim()) return
+    setPlanLoading(true); setPlanError(null); setPlanDraft(null); setPlanResult(null); setPlanOverrides({})
+    try {
+      const pts = drawPointsRef.current.length > 0 ? drawPointsRef.current : undefined
+      const draft = await textPlanDraft({ prompt: planPrompt.trim(), geometry_points: pts })
+      setPlanDraft(draft)
+      const overrides: Record<string, string> = {}
+      for (const [k, v] of Object.entries(draft.extracted_fields)) overrides[k] = String(v)
+      setPlanOverrides(overrides)
+    } catch { setPlanError('AI planning failed — check your input and try again.') }
+    finally { setPlanLoading(false) }
+  }
+
+  const handlePlanRun = async () => {
+    if (!planPrompt.trim()) return
+    setPlanLoading(true); setPlanError(null)
+    try {
+      const pts = drawPointsRef.current.length > 0 ? drawPointsRef.current : undefined
+      const overridesParsed: Record<string, number | string> = {}
+      for (const [k, v] of Object.entries(planOverrides)) overridesParsed[k] = isNaN(Number(v)) ? v : Number(v)
+      const result = await textPlanRun({ prompt: planPrompt.trim(), geometry_points: pts, overrides: overridesParsed })
+      setPlanResult(result)
+    } catch { setPlanError('Simulation failed — fill in missing fields and try again.') }
+    finally { setPlanLoading(false) }
   }
 
   // ── Render ─────────────────────────────────────────────────────────────────
@@ -1188,6 +1387,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           </div>
 
           <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            <LocationSearch onSelect={handleLocationSelect} />
+
             {world && (
               <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem', letterSpacing: '0.10em', textTransform: 'uppercase' }}>
                 {world.zones.length} zones · {world.current_year}
@@ -1242,31 +1443,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
             <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: 'calc(100vh - 260px)', overflowY: 'auto' }}>
               <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '8px' }}>Zones</div>
 
-              {/* Search bar — API integration pending */}
-              <div style={{ position: 'relative', marginBottom: '10px' }}>
-                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"
-                  style={{ position: 'absolute', left: '9px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', opacity: 0.4 }}>
-                  <circle cx="5" cy="5" r="3.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3"/>
-                  <path d="M8 8 L10.5 10.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3" strokeLinecap="round"/>
-                </svg>
-                <input
-                  type="text"
-                  placeholder="Search city, country, lat/lng…"
-                  disabled
-                  style={{
-                    width: '100%', padding: '6px 10px 6px 26px',
-                    background: 'rgba(144,224,239,0.04)',
-                    border: '1px solid rgba(144,224,239,0.14)',
-                    borderRadius: '7px', outline: 'none',
-                    color: 'rgba(255,255,255,0.55)',
-                    fontSize: '0.58rem', fontFamily: 'inherit',
-                    boxSizing: 'border-box',
-                    cursor: 'not-allowed',
-                    opacity: 0.7,
-                  }}
-                />
-              </div>
-
               {world.zones.map(z => (
                 <button
                   key={z.zone_id}
@@ -1305,9 +1481,26 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 <div style={{ padding: '18px 18px 0', flexShrink: 0 }}>
                   {/* Zone header */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-                    <div>
-                      <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '3px' }}>{zone.name}</div>
-                      <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem' }}>{zone.type}</div>
+                    <div style={{ flex: 1, minWidth: 0, marginRight: '8px' }}>
+                      {searchedLocation ? (
+                        <>
+                          <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '2px',
+                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            📍 {searchedLocation.label}
+                          </div>
+                          <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.57rem', marginBottom: '1px' }}>
+                            Regional data · {zone.name}
+                          </div>
+                          <div style={{ color: 'rgba(255,255,255,0.28)', fontSize: '0.55rem', fontStyle: 'italic' }}>
+                            Exact location metrics coming soon
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '3px' }}>{zone.name}</div>
+                          <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem' }}>{zone.type}</div>
+                        </>
+                      )}
                     </div>
                     <RiskBadge level={zone.risk_level} />
                   </div>
@@ -1530,123 +1723,182 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                   {activeTab === 'ai' && (
                     <motion.div key="ai" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
 
-                      {/* Explain Zone */}
-                      <div style={{ marginBottom: '14px' }}>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Ask AI About This Zone</div>
+                      {/* ── Flow 1: AI Plan Builder (RAG + Gemini) ─────────── */}
+                      <div style={{ marginBottom: '4px' }}>
+                        <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ AI Plan Builder</div>
                         <textarea
-                          value={aiQuestion}
-                          onChange={e => setAiQuestion(e.target.value)}
-                          placeholder="What are the main risks here? How can we improve sustainability?"
-                          rows={2}
-                          style={{
-                            width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none',
-                            background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)',
-                            color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5,
-                            fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box',
-                          }}
+                          value={planPrompt}
+                          onChange={e => setPlanPrompt(e.target.value)}
+                          placeholder={'e.g. "I want to build an airport with 3 runways connecting to downtown"'}
+                          rows={3}
+                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.20)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
                         />
-                        <button onClick={handleExplainZone} disabled={aiLoading} style={{
-                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
-                          background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)',
-                          color: 'rgba(144,224,239,0.80)', fontSize: '0.62rem', fontWeight: 600,
-                          transition: 'all 0.18s',
-                        }}>
-                          {aiLoading && !aiSuggestions && !aiReport ? 'Thinking…' : '✦ Explain Zone'}
-                        </button>
-                        {aiExplanation && (
-                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
-                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(144,224,239,0.05)', border: '1px solid rgba(144,224,239,0.12)', borderRadius: '8px' }}>
-                            <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiExplanation.answer}</p>
-                            {aiExplanation.bullets.length > 0 && (
-                              <ul style={{ margin: 0, paddingLeft: '14px' }}>
-                                {aiExplanation.bullets.map((b, i) => (
-                                  <li key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '2px' }}>{b}</li>
-                                ))}
-                              </ul>
-                            )}
-                            {aiExplanation.recommended_actions.length > 0 && (
-                              <div style={{ marginTop: '8px' }}>
-                                <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '4px' }}>Recommended Actions</div>
-                                {aiExplanation.recommended_actions.map((a, i) => (
-                                  <div key={i} style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', marginBottom: '2px' }}>→ {a}</div>
-                                ))}
-                              </div>
-                            )}
-                          </motion.div>
+                        {drawPoints.length > 0 && (
+                          <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.58rem', marginBottom: '7px' }}>
+                            ✓ {drawPoints.length} map point{drawPoints.length > 1 ? 's' : ''} attached
+                          </div>
                         )}
+                        <button onClick={handlePlanDraft} disabled={planLoading || !planPrompt.trim()}
+                          style={{ width: '100%', padding: '8px', borderRadius: '8px', cursor: planLoading || !planPrompt.trim() ? 'default' : 'pointer', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: 'rgba(52,211,153,0.90)', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: planLoading || !planPrompt.trim() ? 0.55 : 1 }}>
+                          {planLoading && !planDraft ? '✦ Analyzing…' : '✦ Analyze with AI'}
+                        </button>
                       </div>
 
-                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
+                      {planDraft && (
+                        <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                          style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.18)', borderRadius: '10px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                            <div style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.62rem', fontWeight: 700, textTransform: 'capitalize' }}>{planDraft.inferred_type.replace(/_/g, ' ')}</div>
+                            <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.56rem' }}>confidence {Math.round(planDraft.confidence * 100)}%</div>
+                          </div>
+                          <p style={{ color: 'rgba(255,255,255,0.60)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 8px' }}>{planDraft.planner_summary}</p>
+                          {planDraft.assumptions.length > 0 && (
+                            <div style={{ marginBottom: '8px' }}>
+                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Assumptions</div>
+                              {planDraft.assumptions.map((a, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.58rem', marginBottom: '2px' }}>· {a}</div>)}
+                            </div>
+                          )}
+                          {planDraft.missing_fields.length > 0 && (
+                            <div style={{ marginBottom: '10px' }}>
+                              <div style={{ color: 'rgba(251,191,36,0.65)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '6px' }}>Fill in missing fields</div>
+                              {planDraft.missing_fields.map(field => (
+                                <div key={field} style={{ marginBottom: '6px' }}>
+                                  <div style={{ color: 'rgba(255,255,255,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{field.replace(/_/g, ' ')}</div>
+                                  <input
+                                    type="text"
+                                    value={planOverrides[field] ?? ''}
+                                    onChange={e => setPlanOverrides(p => ({ ...p, [field]: e.target.value }))}
+                                    placeholder="Enter value"
+                                    style={{ width: '100%', padding: '6px 9px', borderRadius: '6px', boxSizing: 'border-box', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(251,191,36,0.25)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', outline: 'none' }}
+                                  />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {Object.keys(planDraft.extracted_fields).length > 0 && planDraft.missing_fields.length === 0 && (
+                            <div style={{ marginBottom: '8px' }}>
+                              <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Extracted Fields</div>
+                              {Object.entries(planDraft.extracted_fields).map(([k, v]) => (
+                                <div key={k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.58rem', marginBottom: '2px' }}>
+                                  <span style={{ color: 'rgba(255,255,255,0.40)', textTransform: 'capitalize' }}>{k.replace(/_/g, ' ')}</span>
+                                  <span style={{ color: 'rgba(144,224,239,0.75)' }}>{String(v)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          <button onClick={handlePlanRun} disabled={planLoading}
+                            style={{ width: '100%', padding: '9px', borderRadius: '8px', cursor: planLoading ? 'default' : 'pointer', background: 'linear-gradient(135deg, rgba(52,211,153,0.20) 0%, rgba(52,211,153,0.08) 100%)', border: '1px solid rgba(52,211,153,0.38)', color: '#34d399', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: planLoading ? 0.6 : 1 }}>
+                            {planLoading ? 'Running simulation…' : '⟶ Run Simulation'}
+                          </button>
+                        </motion.div>
+                      )}
 
-                      {/* Suggest Improvements */}
+                      {planResult && (
+                        <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                          style={{ margin: '10px 0', padding: '12px', background: 'rgba(52,211,153,0.04)', border: '1px solid rgba(52,211,153,0.22)', borderRadius: '10px' }}>
+                          <div style={{ color: 'rgba(52,211,153,0.70)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '6px' }}>Simulation Result</div>
+                          <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                            <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
+                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.54rem', marginBottom: '3px' }}>Plan Score</div>
+                              <div style={{ color: '#34d399', fontSize: '0.88rem', fontWeight: 700 }}>{planResult.submitted_plan.plan_score.toFixed(0)}</div>
+                            </div>
+                            <div style={{ flex: 1, padding: '8px', background: 'rgba(255,255,255,0.04)', borderRadius: '8px', textAlign: 'center' }}>
+                              <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.54rem', marginBottom: '3px' }}>With Mitigation</div>
+                              <div style={{ color: 'rgba(144,224,239,0.90)', fontSize: '0.88rem', fontWeight: 700 }}>{planResult.mitigated_plan.plan_score.toFixed(0)}</div>
+                            </div>
+                          </div>
+                          <p style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, margin: '0 0 6px' }}>{planResult.comparison_summary}</p>
+                          <div style={{ color: 'rgba(144,224,239,0.60)', fontSize: '0.58rem', fontWeight: 600 }}>Recommendation: {planResult.recommended_option}</div>
+                          {planResult.submitted_plan.required_mitigations.length > 0 && (
+                            <div style={{ marginTop: '8px' }}>
+                              <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.54rem', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '4px' }}>Required Mitigations</div>
+                              {planResult.submitted_plan.required_mitigations.map((m, i) => <div key={i} style={{ color: 'rgba(251,191,36,0.75)', fontSize: '0.58rem', marginBottom: '2px' }}>· {m}</div>)}
+                            </div>
+                          )}
+                        </motion.div>
+                      )}
+
+                      {planError && <div style={{ color: '#f87171', fontSize: '0.60rem', marginBottom: '10px' }}>{planError}</div>}
+
+                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '12px 0' }} />
+
+                      {/* ── Flow 2: Goal-based simulation ──────────────────── */}
                       <div style={{ marginBottom: '14px' }}>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Suggest Improvements</div>
-                        <button onClick={handleSuggestImprovements} disabled={aiLoading} style={{
-                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
-                          background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)',
-                          color: 'rgba(167,139,250,0.80)', fontSize: '0.62rem', fontWeight: 600,
-                          transition: 'all 0.18s',
-                        }}>
-                          {aiLoading && !aiExplanation && !aiReport ? 'Thinking…' : '⟳ Get Improvement Plan'}
-                        </button>
-                        {aiSuggestions && (
-                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
-                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.05)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
-                            {aiSuggestions.priority_actions.length > 0 && (
-                              <div style={{ marginBottom: '8px' }}>
-                                <div style={{ color: 'rgba(167,139,250,0.60)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '5px' }}>Priority Actions</div>
-                                {aiSuggestions.priority_actions.map((a, i) => (
-                                  <div key={i} style={{ color: 'rgba(167,139,250,0.85)', fontSize: '0.60rem', marginBottom: '3px' }}>▸ {a}</div>
-                                ))}
-                              </div>
-                            )}
-                            {aiSuggestions.suggestions.map((s, i) => (
-                              <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(167,139,250,0.25)' }}>{s}</div>
-                            ))}
-                            {aiSuggestions.reasoning && (
-                              <p style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.58rem', lineHeight: 1.55, marginTop: '8px', fontStyle: 'italic' }}>{aiSuggestions.reasoning}</p>
-                            )}
-                          </motion.div>
-                        )}
-                      </div>
-
-                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
-
-                      {/* Generate Report */}
-                      <div>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '7px' }}>Simulation Report</div>
-                        <button onClick={handleGenerateReport} disabled={aiLoading} style={{
-                          width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading ? 'default' : 'pointer',
-                          background: 'rgba(251,191,36,0.07)', border: '1px solid rgba(251,191,36,0.22)',
-                          color: 'rgba(251,191,36,0.80)', fontSize: '0.62rem', fontWeight: 600,
-                          transition: 'all 0.18s',
-                        }}>
-                          {aiLoading && !aiExplanation && !aiSuggestions ? 'Generating…' : '⬡ Generate Report'}
+                        <div style={{ color: 'rgba(167,139,250,0.55)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ Goal-Based Simulation</div>
+                        <textarea
+                          value={goalPrompt}
+                          onChange={e => setGoalPrompt(e.target.value)}
+                          placeholder={'e.g. "Reduce pollution by 30% in 5 years"'}
+                          rows={2}
+                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(167,139,250,0.04)', border: '1px solid rgba(167,139,250,0.18)', color: 'rgba(255,255,255,0.80)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
+                        />
+                        <button onClick={handleGenerateReport} disabled={aiLoading || !zone}
+                          style={{ width: '100%', padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.28)', color: 'rgba(167,139,250,0.90)', fontSize: '0.62rem', fontWeight: 700, transition: 'all 0.18s', opacity: aiLoading || !zone ? 0.55 : 1 }}>
+                          {aiLoading && !aiExplanation && !aiSuggestions ? 'Generating…' : '⬡ Simulate & Generate Report'}
                         </button>
                         {aiReport && (
                           <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
-                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(251,191,36,0.05)', border: '1px solid rgba(251,191,36,0.14)', borderRadius: '8px' }}>
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.04)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
                             <p style={{ color: 'rgba(255,255,255,0.68)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiReport.report_text}</p>
                             {aiReport.key_findings.length > 0 && (
                               <div style={{ marginBottom: '8px' }}>
-                                <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '5px' }}>Key Findings</div>
-                                {aiReport.key_findings.map((f, i) => <div key={i} style={{ color: 'rgba(251,191,36,0.80)', fontSize: '0.60rem', marginBottom: '3px' }}>· {f}</div>)}
+                                <div style={{ color: 'rgba(167,139,250,0.55)', fontSize: '0.55rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '5px' }}>Key Findings</div>
+                                {aiReport.key_findings.map((f, i) => <div key={i} style={{ color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', marginBottom: '3px' }}>· {f}</div>)}
                               </div>
                             )}
                             {aiReport.recommendations.map((r, i) => (
-                              <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(251,191,36,0.25)' }}>{r}</div>
+                              <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(167,139,250,0.25)' }}>{r}</div>
                             ))}
                             {aiReport.pdf_url && (
-                              <a href={aiReport.pdf_url} target="_blank" rel="noreferrer"
-                                style={{ display: 'inline-block', marginTop: '8px', color: 'rgba(251,191,36,0.70)', fontSize: '0.58rem', textDecoration: 'underline' }}>
-                                ↗ Download PDF Report
+                              <a href={aiReport.pdf_url} download target="_blank" rel="noreferrer"
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', marginTop: '10px', padding: '7px 14px', borderRadius: '8px', background: 'rgba(167,139,250,0.12)', border: '1px solid rgba(167,139,250,0.30)', color: 'rgba(167,139,250,0.90)', fontSize: '0.60rem', fontWeight: 700, textDecoration: 'none' }}>
+                                ↓ Download PDF Report
                               </a>
                             )}
                           </motion.div>
                         )}
                       </div>
 
-                      {aiError && <div style={{ marginTop: '10px', color: '#f87171', fontSize: '0.60rem' }}>{aiError}</div>}
+                      <div style={{ height: '1px', background: 'rgba(144,224,239,0.08)', margin: '4px 0 14px' }} />
+
+                      {/* ── Zone Explainer ─────────────────────────────────── */}
+                      <div style={{ marginBottom: '14px' }}>
+                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', letterSpacing: '0.14em', textTransform: 'uppercase', marginBottom: '6px' }}>▸ Ask AI About This Zone</div>
+                        <textarea value={aiQuestion} onChange={e => setAiQuestion(e.target.value)}
+                          placeholder="What are the main risks here? How can we improve sustainability?"
+                          rows={2}
+                          style={{ width: '100%', padding: '8px 10px', borderRadius: '8px', resize: 'none', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(144,224,239,0.14)', color: 'rgba(255,255,255,0.75)', fontSize: '0.62rem', lineHeight: 1.5, fontFamily: 'inherit', outline: 'none', marginBottom: '7px', boxSizing: 'border-box' }}
+                        />
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button onClick={handleExplainZone} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
+                            {aiLoading && !aiSuggestions ? 'Thinking…' : '✦ Explain'}
+                          </button>
+                          <button onClick={handleSuggestImprovements} disabled={aiLoading || !zone} style={{ flex: 1, padding: '8px', borderRadius: '8px', cursor: aiLoading || !zone ? 'default' : 'pointer', background: 'rgba(167,139,250,0.08)', border: '1px solid rgba(167,139,250,0.22)', color: 'rgba(167,139,250,0.80)', fontSize: '0.60rem', fontWeight: 600, opacity: aiLoading || !zone ? 0.55 : 1 }}>
+                            {aiLoading && !aiExplanation ? 'Thinking…' : '⟳ Suggest'}
+                          </button>
+                        </div>
+                        {aiExplanation && (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(144,224,239,0.05)', border: '1px solid rgba(144,224,239,0.12)', borderRadius: '8px' }}>
+                            <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: '0 0 8px' }}>{aiExplanation.answer}</p>
+                            {aiExplanation.bullets.map((b, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.50)', fontSize: '0.60rem', marginBottom: '2px' }}>· {b}</div>)}
+                            {aiExplanation.recommended_actions.length > 0 && (
+                              <div style={{ marginTop: '8px' }}>
+                                <div style={{ color: 'rgba(52,211,153,0.55)', fontSize: '0.54rem', textTransform: 'uppercase', marginBottom: '4px' }}>Recommended</div>
+                                {aiExplanation.recommended_actions.map((a, i) => <div key={i} style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.58rem', marginBottom: '2px' }}>→ {a}</div>)}
+                              </div>
+                            )}
+                          </motion.div>
+                        )}
+                        {aiSuggestions && (
+                          <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
+                            style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.05)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
+                            <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: 0, whiteSpace: 'pre-wrap' }}>{aiSuggestions.analysis}</p>
+                          </motion.div>
+                        )}
+                      </div>
+
+                      {aiError && <div style={{ marginTop: '6px', color: '#f87171', fontSize: '0.60rem' }}>{aiError}</div>}
                     </motion.div>
                   )}
 
@@ -1879,10 +2131,21 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                         {p.sustainability_score != null && <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.58rem' }}>Score: {p.sustainability_score.toFixed(1)}</div>}
                         <div style={{ color: 'rgba(255,255,255,0.25)', fontSize: '0.55rem', marginTop: '5px' }}>{new Date(p.created_at).toLocaleDateString()}</div>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '8px' }}>
-                          <button onClick={() => handleProjectReportGenerate(p.project_id)} style={{ padding: '7px 10px', borderRadius: '8px', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.22)', color: 'rgba(251,191,36,0.82)', fontSize: '0.56rem', fontWeight: 700, cursor: 'pointer' }}>
-                            Generate Report
-                          </button>
-                          {projectReportStatus[p.project_id] && <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.55rem', textAlign: 'right' }}>{projectReportStatus[p.project_id]}</div>}
+                          {projectReportUrls[p.project_id] ? (
+                            <a href={projectReportUrls[p.project_id]} download target="_blank" rel="noreferrer"
+                              style={{ flex: 1, padding: '7px 10px', borderRadius: '8px', background: 'rgba(52,211,153,0.10)', border: '1px solid rgba(52,211,153,0.30)', color: '#34d399', fontSize: '0.56rem', fontWeight: 700, textDecoration: 'none', textAlign: 'center' }}>
+                              ↓ Download PDF
+                            </a>
+                          ) : (
+                            <button onClick={() => handleProjectReportGenerate(p.project_id)}
+                              disabled={projectReportStatus[p.project_id] === 'Generating…'}
+                              style={{ flex: 1, padding: '7px 10px', borderRadius: '8px', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.22)', color: 'rgba(251,191,36,0.82)', fontSize: '0.56rem', fontWeight: 700, cursor: 'pointer' }}>
+                              {projectReportStatus[p.project_id] === 'Generating…' ? 'Generating…' : 'Generate Report'}
+                            </button>
+                          )}
+                          {projectReportStatus[p.project_id] && !projectReportUrls[p.project_id] && (
+                            <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.55rem', textAlign: 'right' }}>{projectReportStatus[p.project_id]}</div>
+                          )}
                         </div>
                       </div>
                     ))}

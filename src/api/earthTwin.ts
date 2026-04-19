@@ -257,11 +257,13 @@ export interface ProjectReportGenerationResponse {
 }
 
 export interface SaveProjectRequest {
-  name:                string
-  infrastructure_type: string
-  zone_id?:            string
-  simulation_result?:  Record<string, unknown>
-  text_planning?:      MyProject['text_planning']
+  name:                  string
+  infrastructure_type:   string
+  zone_id?:              string
+  location?:             { latitude: number; longitude: number }
+  mitigation_commitment?:MitigationCommitment
+  simulation_result?:    Record<string, unknown>
+  text_planning?:        MyProject['text_planning']
 }
 
 // ── Text Planning ─────────────────────────────────────────────────────────────
@@ -277,13 +279,35 @@ export interface TextDraftResponse {
 
 // ── AI Suggest Improvements ───────────────────────────────────────────────────
 
+export interface SuggestImprovementsRequest {
+  zone_id:             string
+  goal:                string
+  zone_name:           string
+  actions:             { action_type: string; intensity: number; duration_years: number }[]
+  initial_metrics:     Record<string, number>
+  final_metrics:       Record<string, number>
+  projection_years:    number
+  sustainability_score:number
+  overall_outlook:     string
+}
+
 export interface SuggestImprovementsResponse {
-  suggestions:      string[]
-  priority_actions: string[]
-  reasoning:        string
+  analysis: string
 }
 
 // ── Simulation Report ─────────────────────────────────────────────────────────
+
+export interface SimulationReportRequest {
+  goal:                 string
+  zone_name:            string
+  actions:              string[]
+  initial_metrics:      Record<string, number>
+  final_metrics:        Record<string, number>
+  projection_years:     number
+  sustainability_score: number
+  overall_outlook:      string
+  zone_id?:             string
+}
 
 export interface SimulationReportResponse {
   report_text:     string
@@ -381,14 +405,24 @@ export const getBuildOptions = (): Promise<BuildSection[]> =>
 export const explainZone = (zone_id: string, question: string, mode: SimulationMode = 'planning') =>
   post<AIExplainResponse>('/ai/explain', { zone_id, question, mode })
 
-export const suggestImprovements = (zone_id: string, context?: string) =>
-  post<SuggestImprovementsResponse>('/ai/suggest-improvements', { zone_id, context })
+export const suggestImprovements = (req: SuggestImprovementsRequest) =>
+  post<SuggestImprovementsResponse>('/ai/suggest-improvements', req)
 
-export const generateSimulationReport = (req: {
-  zone_id:            string
-  simulation_result?: Record<string, unknown>
-  action_applied?:    string
-}) => post<SimulationReportResponse>('/simulation/report', req)
+export const generateSimulationReport = async (req: SimulationReportRequest): Promise<SimulationReportResponse> => {
+  const res = await fetch(`${BASE}/simulation/report`, {
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body:    JSON.stringify(req),
+  })
+  if (!res.ok) throw new Error(`POST /simulation/report → ${res.status}`)
+  const contentType = res.headers.get('content-type') ?? ''
+  if (contentType.includes('application/pdf')) {
+    const blob = await res.blob()
+    const pdf_url = URL.createObjectURL(blob)
+    return { report_text: '', key_findings: [], recommendations: [], pdf_url }
+  }
+  return res.json()
+}
 
 export const textPlanDraft = (req: {
   prompt:           string
