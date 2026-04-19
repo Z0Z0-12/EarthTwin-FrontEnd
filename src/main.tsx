@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, useNavigate } from 'react-router-dom'
 import './index.css'
 import App from './App.tsx'
 import DashboardPage from './pages/DashboardPage.tsx'
+import { AuthProvider } from './auth/AuthProvider.tsx'
 
 function DashboardRoute() {
   const navigate = useNavigate()
@@ -12,11 +13,13 @@ function DashboardRoute() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrowserRouter>
-      <Routes>
-        <Route path="/"          element={<App />} />
-        <Route path="/dashboard" element={<DashboardRoute />} />
-      </Routes>
-    </BrowserRouter>
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/"          element={<App />} />
+          <Route path="/dashboard" element={<DashboardRoute />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
   </StrictMode>,
 )
