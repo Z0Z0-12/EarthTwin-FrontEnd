@@ -1,73 +1,144 @@
-# React + TypeScript + Vite
+# Earth Twin Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Interactive 3D environmental simulation interface built with React, TypeScript, CesiumJS, and Framer Motion.
 
-Currently, two official plugins are available:
+This frontend powers:
+- a cinematic landing experience,
+- a globe-first simulation dashboard,
+- AI-assisted planning/report workflows,
+- and responsive pages for About, Demo, and Contact.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## What This App Does
 
-## React Compiler
+Earth Twin helps users explore environmental impact before real-world decisions by combining:
+- a navigable 3D Earth,
+- location-aware zone interaction,
+- infrastructure simulation controls,
+- and AI-driven planning + analysis outputs.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Core Features
 
-## Expanding the ESLint configuration
+- 3D Globe Experience
+- Cesium-powered Earth rendering with atmosphere, lighting, and zone markers.
+- Click/tap-to-enter interaction from landing page to dashboard.
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+- Smart Location Search
+- Search city/country/landmark using Nominatim/OpenStreetMap.
+- Camera flies to the selected place with altitude tuned by location type.
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+- Zone Intelligence Dashboard
+- Global state panel plus zone-level metrics:
+- sustainability, ecosystem health, biodiversity, pollution, traffic, temperature.
+- Mobile-ready UI with collapsible panels and responsive layouts.
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+- Build & Simulate Workflows
+- Infrastructure simulation types include:
+- `road`, `highway`, `bridge`, `building`, `airport`, `solar_farm`, `dam`, `industrial`.
+- Draw-on-map interactions (line/polygon), auto-parameter fill, and visualized outcomes on globe.
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+- AI Planning + Analysis
+- AI Plan Builder flow (draft -> run simulation).
+- Ask-AI zone explanation, improvement suggestions, and simulation report generation.
+- Report view/download experience integrated in the dashboard.
+
+- Product Pages
+- `/about`: interactive 3D plant + card storytelling scene.
+- `/demo`: demo video page (uses `public/demo-video.mp4`).
+- `/contact`: contact and collaboration info page.
+
+## Tech Stack
+
+- React 19 + TypeScript
+- Vite 8
+- CesiumJS + `vite-plugin-cesium`
+- Framer Motion
+- React Three Fiber / Drei (for selected 3D scenes)
+- Supabase Auth (`@supabase/supabase-js`)
+- jsPDF (report export)
+- React Router
+
+## Project Routes
+
+- `/` - Landing page
+- `/dashboard` - Main simulation + AI workspace
+- `/about` - About experience
+- `/demo` - Demo video page
+- `/contact` - Contact page
+
+## Getting Started
+
+### 1) Install dependencies
+
+```bash
+npm install
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+### 2) Configure environment variables
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+Copy `.env.example` to `.env` and set values:
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```bash
+cp .env.example .env
 ```
+
+Required variables used by the app:
+
+- `NEXT_PUBLIC_SUPABASE_URL`
+- `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+- `NEXT_PUBLIC_API_BASE_URL`
+- `VITE_CESIUM_ION_TOKEN`
+
+Notes:
+- `NEXT_PUBLIC_API_BASE_URL` should point to your backend base URL (without `/api/v1` is fine; the app appends it when needed).
+- `VITE_CESIUM_ION_TOKEN` is required for Cesium assets/imagery access.
+
+### 3) Start development server
+
+```bash
+npm run dev
+```
+
+Open `http://localhost:5173`.
+
+## Available Scripts
+
+- `npm run dev` - Start Vite dev server
+- `npm run build` - Type-check and create production build
+- `npm run preview` - Preview production build locally
+- `npm run lint` - Run ESLint
+
+## Demo Video Setup
+
+The Demo page expects:
+
+- `public/demo-video.mp4`
+
+Replace this file with your own product demo video and keep the same filename, or update `VIDEO_SRC` in `src/pages/DemoPage.tsx`.
+
+## Repository Structure (high level)
+
+```text
+src/
+  api/                 # API client + typed responses
+  auth/                # Auth provider/state
+  components/
+    layout/            # Navbar and shell components
+    scene/             # 3D scene components (Earth, About plant)
+    ui/                # Shared UI building blocks
+  lib/                 # Env, PDF generation, helpers
+  pages/               # Route pages
+  hooks/               # Shared hooks (viewport, etc.)
+```
+
+## Deployment
+
+This project is Vite-based and deploys cleanly to platforms like Vercel/Netlify.
+
+Before deploying:
+- Set the same environment variables in your hosting provider.
+- Ensure Cesium token is configured for production domain usage.
+- Confirm backend CORS allows your deployed frontend origin.
+
+## Additional Documentation
+
+See [DOCUMENTATION.md](./DOCUMENTATION.md) for deeper project context and implementation notes.
