@@ -1,4 +1,3 @@
-import { useMemo } from 'react'
 import { motion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
 import Navbar from '@/components/layout/Navbar'
@@ -6,11 +5,10 @@ import Stars from '@/components/ui/Stars'
 import SpaceAtmosphere from '@/components/ui/SpaceAtmosphere'
 import { useViewport } from '@/hooks/useViewport'
 
-const VIDEO_SRC = '/demo-video.mp4'
+const DEMO_EMBED_URL = 'https://www.youtube.com/embed/wQB1efMHG1c?rel=0'
 
 export default function DemoPage() {
   const navigate = useNavigate()
-  const videoTitle = useMemo(() => 'Earth Twin Product Demo', [])
   const { isMobile } = useViewport()
 
   return (
@@ -114,18 +112,19 @@ export default function DemoPage() {
                 position: 'relative',
               }}
             >
-              <video
-                controls
-                preload="metadata"
-                src={VIDEO_SRC}
+              <iframe
+                src={DEMO_EMBED_URL}
+                title="Earth Twin Product Demo"
                 style={{
                   width: '100%',
                   height: '100%',
-                  objectFit: 'cover',
                   display: 'block',
                   background: '#050b14',
+                  border: 'none',
                 }}
-                aria-label={videoTitle}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
               />
             </div>
           </div>
@@ -142,7 +141,7 @@ export default function DemoPage() {
               lineHeight: 1.6,
             }}
           >
-            Drop your demo video at <code>public/demo-video.mp4</code> and this page is ready for showcase.
+            Demo video is now embedded from YouTube for live showcase.
           </div>
         </motion.div>
       </main>
