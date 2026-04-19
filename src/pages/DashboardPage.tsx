@@ -6,7 +6,6 @@ import {
   getWorld, getZone, applyAction, resetWorld,
   explainZone, suggestImprovements, generateSimulationReport,
   getAuthMe, getMyProjects, saveMyProject,
-  ACTION_TYPES,
   type WorldState, type ZoneDetailResponse,
   type ApplyActionResponse, type RiskLevel,
   type GeometryPoint, type GeometryResolveResponse,
@@ -141,6 +140,72 @@ const CONSTRUCTION_TYPES: ConstructionType[] = [
       { key: 'factories', label: 'Factories', unit: '',     min: 1,   max: 100, step: 1,   defaultVal: 10 },
     ] },
 ]
+
+const CONSTRUCTION_ICONS: Record<string, React.ReactNode> = {
+  road: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M5 3 L5 19M17 3 L17 19" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+      <path d="M11 4 L11 7M11 10 L11 12M11 15 L11 18" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" opacity="0.6"/>
+    </svg>
+  ),
+  highway: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M3 3 L3 19M19 3 L19 19" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+      <path d="M8 3 L8 19M14 3 L14 19" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" opacity="0.5"/>
+      <path d="M11 4 L11 6.5M11 9.5 L11 12M11 15 L11 17.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity="0.45"/>
+    </svg>
+  ),
+  bridge: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M2 15 Q11 5 20 15" stroke="currentColor" strokeWidth="1.8" fill="none" strokeLinecap="round"/>
+      <path d="M2 18 L20 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+      <path d="M2 15 L2 18M20 15 L20 18" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"/>
+      <path d="M7.5 11 L7.5 18M11 8 L11 18M14.5 11 L14.5 18" stroke="currentColor" strokeWidth="1" strokeLinecap="round" opacity="0.55"/>
+    </svg>
+  ),
+  building: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <rect x="6" y="2" width="10" height="18" rx="0.5" stroke="currentColor" strokeWidth="1.7"/>
+      <rect x="8" y="4.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="12" y="4.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="8" y="8.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="12" y="8.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="8" y="12.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="12" y="12.5" width="2" height="2" rx="0.3" fill="currentColor" opacity="0.65"/>
+      <rect x="9.5" y="17" width="3" height="3" rx="0.3" stroke="currentColor" strokeWidth="1.2" fill="none"/>
+    </svg>
+  ),
+  dam: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M3 4 L3 19 L8.5 17 L8.5 4 Z" stroke="currentColor" strokeWidth="1.6" fill="none" strokeLinejoin="round"/>
+      <path d="M8.5 8  Q13 7  17 8  Q19 8.5 21 8"  stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.75"/>
+      <path d="M8.5 12 Q13 11 17 12 Q19 12.5 21 12" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.75"/>
+      <path d="M8.5 16 Q13 15 17 16 Q19 16.5 21 16" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.75"/>
+    </svg>
+  ),
+  airport: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M11 2 C12.2 2 13 2.8 13 4 L13 9 L20 13 L20 15 L13 13 L13 17 L15 18 L15 20 L11 19 L7 20 L7 18 L9 17 L9 13 L2 15 L2 13 L9 9 L9 4 C9 2.8 9.8 2 11 2 Z" stroke="currentColor" strokeWidth="1.5" fill="none" strokeLinejoin="round"/>
+    </svg>
+  ),
+  solar_farm: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <rect x="2"  y="9" width="8" height="5" rx="0.5" stroke="currentColor" strokeWidth="1.5"/>
+      <path d="M6 9 L6 14M2 11.5 L10 11.5" stroke="currentColor" strokeWidth="0.9" opacity="0.55"/>
+      <rect x="12" y="9" width="8" height="5" rx="0.5" stroke="currentColor" strokeWidth="1.5"/>
+      <path d="M16 9 L16 14M12 11.5 L20 11.5" stroke="currentColor" strokeWidth="0.9" opacity="0.55"/>
+      <path d="M5.5 7 L4.5 5M11 6 L11 4M16.5 7 L17.5 5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.65"/>
+    </svg>
+  ),
+  industrial: (
+    <svg width="22" height="22" viewBox="0 0 22 22" fill="none">
+      <path d="M2 20 L2 13 L8 16 L8 13 L14 16 L14 13 L20 16 L20 20 Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" fill="none"/>
+      <rect x="7.5" y="5" width="3" height="8" rx="0.4" stroke="currentColor" strokeWidth="1.4"/>
+      <rect x="13"  y="7" width="3" height="6" rx="0.4" stroke="currentColor" strokeWidth="1.4"/>
+      <path d="M9 5 L9 3.5M14.5 7 L14.5 5.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeDasharray="1.5 1.5" opacity="0.65"/>
+    </svg>
+  ),
+}
 
 function computeMockBuildResult(typeId: string, params: Record<string, number>, duration: number): BuildResult {
   const df = Math.log10(duration + 1) / Math.log10(51)
@@ -358,15 +423,11 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   // ── Core state ─────────────────────────────────────────────────────────────
   const [world,        setWorld]        = useState<WorldState | null>(null)
   const [selectedZone, setSelectedZone] = useState<ZoneDetailResponse | null>(null)
-  const [selectedAct,  setSelectedAct]  = useState(ACTION_TYPES[0].id)
-  const [intensity,    setIntensity]    = useState(5)    // displayed as 1–10, sent as /10
-  const [duration,     setDuration]     = useState(10)   // years, max 25
-  const [applying,     setApplying]     = useState(false)
   const [applyResult,  setApplyResult]  = useState<ApplyActionResponse | null>(null)
   const [loading,      setLoading]      = useState(true)
   const [error,        setError]        = useState<string | null>(null)
   const [resetting,    setResetting]    = useState(false)
-  const [activeTab,    setActiveTab]    = useState<'metrics' | 'actions' | 'build' | 'result' | 'ai'>('metrics')
+  const [activeTab,    setActiveTab]    = useState<'metrics' | 'build' | 'result' | 'ai'>('metrics')
 
   // ── Auth state ────────────────────────────────────────────────────────────
   const [authToken,      setAuthToken]      = useState<string | null>(() => localStorage.getItem('et_token'))
@@ -432,16 +493,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
   useEffect(() => { loadWorld() }, [loadWorld])
 
-  // ── Auto-open right panel on load — select first zone so Build tab is visible ──
-  const autoSelectedRef = useRef(false)
-  useEffect(() => {
-    if (!world || autoSelectedRef.current) return
-    autoSelectedRef.current = true
-    // Silently populate selectedZone without flying the camera
-    if (world.zones.length > 0) {
-      getZone(world.zones[0].zone_id).then(setSelectedZone).catch(() => {})
-    }
-  }, [world])
+
 
 
   // ── Cesium setup ────────────────────────────────────────────────────────────
@@ -742,35 +794,173 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       clearInfrastructure()
       const positions = pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude, p.latitude))
 
-      if (inferredTool === 'line') {
-        const lineColor = activeBuildType === 'highway' ? '#f97316'
-                        : activeBuildType === 'bridge'  ? '#a78bfa'
-                        : '#94a3b8'  // road = grey
-        const lineWidth = activeBuildType === 'highway' ? 7 : activeBuildType === 'bridge' ? 5 : 4
+      if (inferredTool === 'line' && activeBuildType === 'bridge') {
+        // ── Bridge: deck + parallel rails + tower markers ──────────────────
+        const p0 = pts[0], p1 = pts[pts.length - 1]
+        const dx = p1.longitude - p0.longitude
+        const dy = p1.latitude  - p0.latitude
+        const mag = Math.sqrt(dx * dx + dy * dy) || 1
+        // Perpendicular offset (~180 m in degrees at equator)
+        const ox = (-dy / mag) * 0.0016
+        const oy = ( dx / mag) * 0.0016
+        const mid = { longitude: (p0.longitude + p1.longitude) / 2, latitude: (p0.latitude + p1.latitude) / 2 }
+
+        // Main deck — wide white span
         infraRef.current.push(viewer.entities.add({
-          polyline: {
-            positions,
-            width: lineWidth,
-            clampToGround: true,
-            material: Cesium.Color.fromCssColorString(lineColor).withAlpha(0.95),
-          },
+          polyline: { positions, width: 9, clampToGround: true, material: Cesium.Color.fromCssColorString('#e2e8f0').withAlpha(0.96) },
         }))
+        // Left rail
+        infraRef.current.push(viewer.entities.add({
+          polyline: { positions: pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox, p.latitude + oy)),
+            width: 2.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.85) },
+        }))
+        // Right rail
+        infraRef.current.push(viewer.entities.add({
+          polyline: { positions: pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude - ox, p.latitude - oy)),
+            width: 2.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.85) },
+        }))
+        // Tower markers — start, mid, end
+        for (const tp of [p0, mid, p1]) {
+          infraRef.current.push(viewer.entities.add({
+            position: Cesium.Cartesian3.fromDegrees(tp.longitude, tp.latitude),
+            point: {
+              pixelSize: 14, color: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.95),
+              outlineColor: Cesium.Color.WHITE.withAlpha(0.80), outlineWidth: 2,
+              heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+              disableDepthTestDistance: Number.POSITIVE_INFINITY,
+            },
+          }))
+        }
+        // Suspension cables — from each tower to deck endpoints
+        for (const tower of [p0, mid, p1]) {
+          for (const end of [p0, p1]) {
+            if (tower === end) continue
+            infraRef.current.push(viewer.entities.add({
+              polyline: {
+                positions: [
+                  Cesium.Cartesian3.fromDegrees(tower.longitude, tower.latitude),
+                  Cesium.Cartesian3.fromDegrees(end.longitude,   end.latitude),
+                ],
+                width: 1.2, clampToGround: true,
+                material: Cesium.Color.fromCssColorString('#a78bfa').withAlpha(0.35),
+              },
+            }))
+          }
+        }
+      } else if (activeBuildType === 'road') {
+        // ── Road: asphalt fill + white edge lines + yellow center dashes ───
+        const p0 = pts[0], p1 = pts[pts.length - 1]
+        const dx = p1.longitude - p0.longitude, dy = p1.latitude - p0.latitude
+        const mag = Math.sqrt(dx * dx + dy * dy) || 1
+        const ox = (-dy / mag) * 0.0007, oy = (dx / mag) * 0.0007
+        infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 7, clampToGround: true, material: Cesium.Color.fromCssColorString('#475569').withAlpha(0.92) } }))
+        for (const s of [1, -1]) {
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * s, p.latitude + oy * s)), width: 1.8, clampToGround: true, material: Cesium.Color.WHITE.withAlpha(0.75) } }))
+        }
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1]
+          for (let d = 0; d < 8; d++) {
+            const t0 = d / 8, t1 = (d + 0.45) / 8
+            infraRef.current.push(viewer.entities.add({ polyline: { positions: [
+              Cesium.Cartesian3.fromDegrees(a.longitude + (b.longitude - a.longitude) * t0, a.latitude + (b.latitude - a.latitude) * t0),
+              Cesium.Cartesian3.fromDegrees(a.longitude + (b.longitude - a.longitude) * t1, a.latitude + (b.latitude - a.latitude) * t1),
+            ], width: 1.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.80) } }))
+          }
+        }
+
+      } else if (activeBuildType === 'highway') {
+        // ── Highway: wide dark fill + orange edges + white lane dividers ───
+        const p0 = pts[0], p1 = pts[pts.length - 1]
+        const dx = p1.longitude - p0.longitude, dy = p1.latitude - p0.latitude
+        const mag = Math.sqrt(dx * dx + dy * dy) || 1
+        const ox = (-dy / mag), oy = (dx / mag)
+        infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 16, clampToGround: true, material: Cesium.Color.fromCssColorString('#292524').withAlpha(0.90) } }))
+        for (const s of [1, -1]) {
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * 0.0022 * s, p.latitude + oy * 0.0022 * s)), width: 2.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#f97316').withAlpha(0.92) } }))
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: pts.map(p => Cesium.Cartesian3.fromDegrees(p.longitude + ox * 0.0008 * s, p.latitude + oy * 0.0008 * s)), width: 1.2, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.55), dashLength: 24 }) } }))
+        }
+        infraRef.current.push(viewer.entities.add({ polyline: { positions, width: 2, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.85) } }))
+
+      } else if (activeBuildType === 'building') {
+        // ── Building: blue filled polygon + window grid ─────────────────────
+        const lons = pts.map(p => p.longitude), lats = pts.map(p => p.latitude)
+        const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+        const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+        const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+        infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1e3a5f').withAlpha(0.80), outline: true, outlineColor: Cesium.Color.fromCssColorString('#60a5fa').withAlpha(0.95), outlineWidth: 2.5, height: 0 } }))
+        for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+          infraRef.current.push(viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(minLon + spanLon / 5 * (c + 1), minLat + spanLat / 5 * (r + 1)), point: { pixelSize: 4, color: Cesium.Color.fromCssColorString('#93c5fd').withAlpha(0.85), heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY } }))
+        }
+
+      } else if (activeBuildType === 'dam') {
+        // ── Dam: blue reservoir + thick concrete wall + ripple lines ────────
+        const lons = pts.map(p => p.longitude), lats = pts.map(p => p.latitude)
+        const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+        const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+        const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+        infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#0c4a6e').withAlpha(0.55), outline: true, outlineColor: Cesium.Color.fromCssColorString('#7dd3fc').withAlpha(0.60), outlineWidth: 1.5, height: 0 } }))
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon, maxLat), Cesium.Cartesian3.fromDegrees(maxLon, maxLat)], width: 11, clampToGround: true, material: Cesium.Color.fromCssColorString('#94a3b8').withAlpha(0.96) } }))
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon, maxLat), Cesium.Cartesian3.fromDegrees(maxLon, maxLat)], width: 5, clampToGround: true, material: Cesium.Color.fromCssColorString('#e2e8f0').withAlpha(0.88) } }))
+        for (let i = 1; i <= 3; i++) {
+          const lat = maxLat - spanLat * i / 4
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.08, lat), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.08, lat)], width: 1.5, clampToGround: true, material: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.45) } }))
+        }
+
+      } else if (activeBuildType === 'airport') {
+        // ── Airport: dark tarmac + two runways + threshold markings ─────────
+        const lons = pts.map(p => p.longitude), lats = pts.map(p => p.latitude)
+        const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+        const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+        const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+        const cLon = (minLon + maxLon) / 2, cLat = (minLat + maxLat) / 2
+        infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1e293b').withAlpha(0.82), outline: true, outlineColor: Cesium.Color.fromCssColorString('#cbd5e1').withAlpha(0.65), outlineWidth: 2, height: 0 } }))
+        // Main runway (horizontal)
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.06, cLat), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.06, cLat)], width: 9, clampToGround: true, material: Cesium.Color.fromCssColorString('#334155').withAlpha(0.95) } }))
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.06, cLat), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.06, cLat)], width: 2, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.70), dashLength: 20 }) } }))
+        // Cross runway (vertical)
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(cLon + spanLon * 0.12, minLat + spanLat * 0.08), Cesium.Cartesian3.fromDegrees(cLon + spanLon * 0.12, maxLat - spanLat * 0.08)], width: 7, clampToGround: true, material: Cesium.Color.fromCssColorString('#334155').withAlpha(0.90) } }))
+        infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(cLon + spanLon * 0.12, minLat + spanLat * 0.08), Cesium.Cartesian3.fromDegrees(cLon + spanLon * 0.12, maxLat - spanLat * 0.08)], width: 1.5, clampToGround: true, material: new Cesium.PolylineDashMaterialProperty({ color: Cesium.Color.WHITE.withAlpha(0.65), dashLength: 18 }) } }))
+        for (let d = 1; d <= 4; d++) {
+          const lon = minLon + spanLon * (d / 5)
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(lon, cLat - spanLat * 0.04), Cesium.Cartesian3.fromDegrees(lon, cLat + spanLat * 0.04)], width: 2.5, clampToGround: true, material: Cesium.Color.WHITE.withAlpha(0.65) } }))
+        }
+
+      } else if (activeBuildType === 'solar_farm') {
+        // ── Solar Farm: dark ground + yellow panel rows + column dividers ───
+        const lons = pts.map(p => p.longitude), lats = pts.map(p => p.latitude)
+        const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+        const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+        const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+        infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#1c1917').withAlpha(0.78), outline: true, outlineColor: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.80), outlineWidth: 2, height: 0 } }))
+        for (let r = 0; r < 7; r++) {
+          const lat = minLat + (spanLat / 8) * (r + 1)
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(minLon + spanLon * 0.04, lat), Cesium.Cartesian3.fromDegrees(maxLon - spanLon * 0.04, lat)], width: 3, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.65) } }))
+        }
+        for (let c = 1; c <= 3; c++) {
+          const lon = minLon + (spanLon / 4) * c
+          infraRef.current.push(viewer.entities.add({ polyline: { positions: [Cesium.Cartesian3.fromDegrees(lon, minLat + spanLat * 0.06), Cesium.Cartesian3.fromDegrees(lon, maxLat - spanLat * 0.06)], width: 1, clampToGround: true, material: Cesium.Color.fromCssColorString('#fbbf24').withAlpha(0.28) } }))
+        }
+
       } else {
-        const fillColor = activeBuildType === 'solar_farm'  ? '#fbbf24'
-                        : activeBuildType === 'building'    ? '#60a5fa'
-                        : activeBuildType === 'airport'     ? '#e2e8f0'
-                        : activeBuildType === 'dam'         ? '#94a3b8'
-                        : '#f87171'  // industrial
-        infraRef.current.push(viewer.entities.add({
-          polygon: {
-            hierarchy: new Cesium.PolygonHierarchy(positions),
-            material: Cesium.Color.fromCssColorString(fillColor).withAlpha(0.50),
-            outline: true,
-            outlineColor: Cesium.Color.fromCssColorString(fillColor).withAlpha(0.95),
-            outlineWidth: 2,
-            height: 0,
-          },
-        }))
+        // ── Industrial: compound outline + inner factory blocks + chimneys ──
+        const lons = pts.map(p => p.longitude), lats = pts.map(p => p.latitude)
+        const [minLon, maxLon] = [Math.min(...lons), Math.max(...lons)]
+        const [minLat, maxLat] = [Math.min(...lats), Math.max(...lats)]
+        const [spanLon, spanLat] = [maxLon - minLon, maxLat - minLat]
+        infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy(positions), material: Cesium.Color.fromCssColorString('#3b0000').withAlpha(0.72), outline: true, outlineColor: Cesium.Color.fromCssColorString('#f87171').withAlpha(0.90), outlineWidth: 2.5, height: 0 } }))
+        for (const [cr, cc] of [[0, 0], [0, 1], [1, 0], [1, 1]] as [number, number][]) {
+          const bLon = minLon + spanLon * (0.10 + cc * 0.46)
+          const bLat = minLat + spanLat * (0.12 + cr * 0.46)
+          infraRef.current.push(viewer.entities.add({ polygon: { hierarchy: new Cesium.PolygonHierarchy([
+            Cesium.Cartesian3.fromDegrees(bLon,                       bLat),
+            Cesium.Cartesian3.fromDegrees(bLon + spanLon * 0.36,      bLat),
+            Cesium.Cartesian3.fromDegrees(bLon + spanLon * 0.36,      bLat + spanLat * 0.32),
+            Cesium.Cartesian3.fromDegrees(bLon,                       bLat + spanLat * 0.32),
+          ]), material: Cesium.Color.fromCssColorString('#7f1d1d').withAlpha(0.85), outline: true, outlineColor: Cesium.Color.fromCssColorString('#f87171').withAlpha(0.70), outlineWidth: 1.5, height: 0 } }))
+        }
+        for (const [ox, oy] of [[0.22, 0.78], [0.72, 0.78], [0.22, 0.22], [0.72, 0.22]] as [number, number][]) {
+          infraRef.current.push(viewer.entities.add({ position: Cesium.Cartesian3.fromDegrees(minLon + spanLon * ox, minLat + spanLat * oy), point: { pixelSize: 9, color: Cesium.Color.fromCssColorString('#f87171').withAlpha(0.92), outlineColor: Cesium.Color.fromCssColorString('#fca5a5').withAlpha(0.55), outlineWidth: 3, heightReference: Cesium.HeightReference.CLAMP_TO_GROUND, disableDepthTestDistance: Number.POSITIVE_INFINITY } }))
+        }
       }
 
       // Fly camera DOWN to the built infrastructure — close enough to see it clearly
@@ -792,6 +982,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       addZoneOverlay(zoneId, br.delta_sustainability, br.delta_biodiversity, br.delta_temperature)
     }
     setIsBuilding(false)
+    setActiveTab('result')
   }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, clearInfrastructure, addZoneOverlay])
 
   // ── Zone selection ─────────────────────────────────────────────────────────
@@ -820,31 +1011,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   }, [clearOverlay, clearInfrastructure])
 
   // ── Apply environmental action ─────────────────────────────────────────────
-  const handleApply = async () => {
-    if (!selectedZone) return
-    setApplying(true); setApplyResult(null)
-    try {
-      const r = await applyAction(
-        selectedZone.zone.zone_id,
-        selectedAct,
-        intensity / 10,           // convert 1–10 slider to 0–1
-        Math.min(25, duration),   // backend cap is 25 years
-      )
-      setApplyResult(r)
-      setActiveTab('result')
-      const dSus = r.after.sustainability_score - r.before.sustainability_score
-      const dBio = r.delta.biodiversity_score
-      const dTmp = r.delta.temperature
-      addZoneOverlay(selectedZone.zone.zone_id, dSus, dBio, dTmp)
-      // Refresh world zones
-      getWorld().then(setWorld).catch(() => {})
-    } catch {
-      // noop
-    } finally {
-      setApplying(false)
-    }
-  }
-
   // ── Reset world ────────────────────────────────────────────────────────────
   const handleReset = async () => {
     setResetting(true)
@@ -1031,7 +1197,33 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
           {world && (
             <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: 'calc(100vh - 260px)', overflowY: 'auto' }}>
-              <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '10px' }}>Zones</div>
+              <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '8px' }}>Zones</div>
+
+              {/* Search bar — API integration pending */}
+              <div style={{ position: 'relative', marginBottom: '10px' }}>
+                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"
+                  style={{ position: 'absolute', left: '9px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', opacity: 0.4 }}>
+                  <circle cx="5" cy="5" r="3.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3"/>
+                  <path d="M8 8 L10.5 10.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3" strokeLinecap="round"/>
+                </svg>
+                <input
+                  type="text"
+                  placeholder="Search city, country, lat/lng…"
+                  disabled
+                  style={{
+                    width: '100%', padding: '6px 10px 6px 26px',
+                    background: 'rgba(144,224,239,0.04)',
+                    border: '1px solid rgba(144,224,239,0.14)',
+                    borderRadius: '7px', outline: 'none',
+                    color: 'rgba(255,255,255,0.55)',
+                    fontSize: '0.58rem', fontFamily: 'inherit',
+                    boxSizing: 'border-box',
+                    cursor: 'not-allowed',
+                    opacity: 0.7,
+                  }}
+                />
+              </div>
+
               {world.zones.map(z => (
                 <button
                   key={z.zone_id}
@@ -1085,7 +1277,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
                   {/* Tabs */}
                   <div style={{ display: 'flex', gap: '5px', marginBottom: '14px' }}>
-                    {(['metrics', 'actions', 'build', 'result', 'ai'] as const).map(tab => (
+                    {(['metrics', 'build', 'result', 'ai'] as const).map(tab => (
                       <button key={tab} onClick={() => setActiveTab(tab)} style={{
                         flex: 1, padding: '5px 0',
                         background: activeTab === tab ? (tab === 'build' ? 'rgba(251,191,36,0.15)' : 'rgba(144,224,239,0.15)') : 'rgba(255,255,255,0.04)',
@@ -1132,28 +1324,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                     </motion.div>
                   )}
 
-                  {/* ── Actions ──────────────────────────────────────────── */}
-                  {activeTab === 'actions' && (
-                    <motion.div key="actions" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
-                      <div style={{ marginBottom: '10px' }}>
-                        <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Action</div>
-                        <select value={selectedAct} onChange={e => setSelectedAct(e.target.value)} style={selectStyle}>
-                          {ACTION_TYPES.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
-                        </select>
-                        <p style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.60rem', lineHeight: 1.5, marginTop: '6px' }}>
-                          {ACTION_TYPES.find(a => a.id === selectedAct)?.description}
-                        </p>
-                      </div>
-
-                      <SliderRow label="Intensity" value={intensity} min={1} max={10} onChange={setIntensity} />
-                      <SliderRow label="Duration (years)" value={duration} min={1} max={25} onChange={setDuration} />
-
-                      <button onClick={handleApply} disabled={applying} style={applyBtnStyle(applying)}>
-                        {applying ? 'Simulating…' : 'Apply Simulation'}
-                      </button>
-                    </motion.div>
-                  )}
-
                   {/* ── Build ────────────────────────────────────────────── */}
                   {activeTab === 'build' && (
                     <motion.div key="build" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
@@ -1172,7 +1342,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                             border: `1px solid ${activeBuildType === ct.id ? 'rgba(251,191,36,0.40)' : 'rgba(255,255,255,0.07)'}`,
                             borderRadius: '7px', cursor: 'pointer', transition: 'all 0.16s',
                           }}>
-                            <span style={{ fontSize: '0.90rem', color: activeBuildType === ct.id ? '#fbbf24' : 'rgba(255,255,255,0.45)' }}>{ct.symbol}</span>
+                            <span style={{ color: activeBuildType === ct.id ? '#fbbf24' : 'rgba(255,255,255,0.40)', display: 'flex' }}>{CONSTRUCTION_ICONS[ct.id]}</span>
                             <span style={{ fontSize: '0.48rem', fontWeight: 600, textAlign: 'center', lineHeight: 1.2, color: activeBuildType === ct.id ? 'rgba(251,191,36,0.90)' : 'rgba(255,255,255,0.38)' }}>{ct.name}</span>
                           </button>
                         ))}
@@ -1246,10 +1416,17 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                         )}
                       </button>
 
-                      {/* Results */}
-                      {buildResult && !isBuilding && (
+                    </motion.div>
+                  )}
+
+                  {/* ── Result ───────────────────────────────────────────── */}
+                  {activeTab === 'result' && (
+                    <motion.div key="result" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
+                      {!buildResult && !applyResult ? (
+                        <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.65rem', textAlign: 'center', padding: '12px 0' }}>Run a simulation to see results.</div>
+                      ) : buildResult ? (
+                        /* ── Build simulation result ── */
                         <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.30 }}>
-                          <div style={{ height: '1px', background: 'rgba(251,191,36,0.15)', margin: '14px 0 10px' }} />
                           <div style={{ color: 'rgba(251,191,36,0.55)', fontSize: '0.57rem', letterSpacing: '0.12em', textTransform: 'uppercase', marginBottom: '9px' }}>Projected Impact</div>
                           <DeltaRow label="Sustainability"  value={buildResult.delta_sustainability}  unit="pts"  />
                           <DeltaRow label="Temperature"     value={-buildResult.delta_temperature}    unit="°C"   />
@@ -1261,55 +1438,45 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                             <RiskBadge level={buildResult.new_risk_level} />
                           </div>
                           <p style={{ color: 'rgba(255,255,255,0.48)', fontSize: '0.62rem', lineHeight: 1.65, fontStyle: 'italic', marginTop: '8px' }}>"{buildResult.narrative}"</p>
-
-                          {/* Save to My Projects */}
+                          <div style={{ height: '1px', background: 'rgba(255,255,255,0.06)', margin: '12px 0' }} />
                           <button
                             onClick={authToken ? handleSaveProject : () => setShowSignIn(true)}
                             disabled={savingProject}
                             style={{
-                              width: '100%', marginTop: '12px', padding: '8px',
+                              width: '100%', padding: '8px',
                               background: savedSuccess ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)',
                               border: `1px solid ${savedSuccess ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`,
                               borderRadius: '8px', cursor: savingProject ? 'default' : 'pointer',
                               color: savedSuccess ? '#34d399' : 'rgba(52,211,153,0.70)',
-                              fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em',
-                              transition: 'all 0.20s',
+                              fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em', transition: 'all 0.20s',
                             }}
                           >
-                            {savingProject ? 'Saving…' : savedSuccess ? '✓ Saved to Projects' : authToken ? '↑ Save to My Projects' : '🔒 Sign In to Save'}
+                            {savedSuccess ? '✓ Saved' : savingProject ? 'Saving…' : authToken ? '🔒 Save to My Projects' : '🔒 Sign In to Save'}
                           </button>
                         </motion.div>
-                      )}
-                    </motion.div>
-                  )}
-
-                  {/* ── Result ───────────────────────────────────────────── */}
-                  {activeTab === 'result' && (
-                    <motion.div key="result" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
-                      {!applyResult ? (
-                        <div style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.65rem', textAlign: 'center', padding: '12px 0' }}>Run a simulation to see results.</div>
                       ) : (
+                        /* ── Actions simulation result ── */
                         <>
                           <div style={{ marginBottom: '10px' }}>
-                            <DeltaRow label="Sustainability"    value={applyResult.after.sustainability_score - applyResult.before.sustainability_score} unit="pts" />
-                            <DeltaRow label="Ecosystem Health"  value={applyResult.delta.ecosystem_health}    unit="pts" />
-                            <DeltaRow label="Biodiversity"      value={applyResult.delta.biodiversity_score}  unit="pts" />
-                            <DeltaRow label="Tree Cover"        value={applyResult.delta.tree_cover}          unit="%"   />
-                            <DeltaRow label="Pollution"         value={-applyResult.delta.pollution_level}    unit="pts" />
-                            <DeltaRow label="Temperature"       value={-applyResult.delta.temperature}        unit="°C"  />
+                            <DeltaRow label="Sustainability"    value={applyResult!.after.sustainability_score - applyResult!.before.sustainability_score} unit="pts" />
+                            <DeltaRow label="Ecosystem Health"  value={applyResult!.delta.ecosystem_health}    unit="pts" />
+                            <DeltaRow label="Biodiversity"      value={applyResult!.delta.biodiversity_score}  unit="pts" />
+                            <DeltaRow label="Tree Cover"        value={applyResult!.delta.tree_cover}          unit="%"   />
+                            <DeltaRow label="Pollution"         value={-applyResult!.delta.pollution_level}    unit="pts" />
+                            <DeltaRow label="Temperature"       value={-applyResult!.delta.temperature}        unit="°C"  />
                           </div>
-                          <div style={{ marginBottom: '10px' }}><span style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', textTransform: 'uppercase' }}>Risk: </span><RiskBadge level={applyResult.risk_level} /></div>
-                          {applyResult.derived_effects.length > 0 && (
+                          <div style={{ marginBottom: '10px' }}><span style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', textTransform: 'uppercase' }}>Risk: </span><RiskBadge level={applyResult!.risk_level} /></div>
+                          {applyResult!.derived_effects.length > 0 && (
                             <div style={{ marginBottom: '10px' }}>
                               <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.56rem', textTransform: 'uppercase', letterSpacing: '0.10em', marginBottom: '6px' }}>Derived Effects</div>
-                              {applyResult.derived_effects.slice(0, 3).map((e, i) => (
+                              {applyResult!.derived_effects.slice(0, 3).map((e, i) => (
                                 <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(144,224,239,0.25)' }}>{e}</div>
                               ))}
                             </div>
                           )}
-                          {applyResult.summary_text && (
+                          {applyResult!.summary_text && (
                             <p style={{ color: 'rgba(255,255,255,0.50)', fontSize: '0.62rem', lineHeight: 1.65, fontStyle: 'italic' }}>
-                              "{applyResult.summary_text}"
+                              "{applyResult!.summary_text}"
                             </p>
                           )}
                         </>
@@ -1700,15 +1867,3 @@ const btnStyle: React.CSSProperties = {
   transition: 'color 0.18s, border-color 0.18s, background 0.18s',
 }
 
-const selectStyle: React.CSSProperties = {
-  width: '100%', background: 'rgba(4,28,45,0.80)', border: '1px solid rgba(144,224,239,0.20)',
-  borderRadius: '7px', color: 'rgba(255,255,255,0.75)', fontSize: '0.68rem', padding: '7px 10px', outline: 'none', cursor: 'pointer',
-}
-
-const applyBtnStyle = (disabled: boolean): React.CSSProperties => ({
-  width: '100%', padding: '10px',
-  background: disabled ? 'rgba(144,224,239,0.08)' : 'linear-gradient(135deg, rgba(56,200,224,0.22) 0%, rgba(56,200,224,0.12) 100%)',
-  border: '1px solid rgba(144,224,239,0.30)', borderRadius: '8px', cursor: disabled ? 'default' : 'pointer',
-  color: disabled ? 'rgba(144,224,239,0.45)' : 'rgba(144,224,239,0.90)',
-  fontSize: '0.70rem', fontWeight: 700, letterSpacing: '0.12em', textTransform: 'uppercase', transition: 'all 0.20s',
-})
