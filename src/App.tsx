@@ -74,6 +74,9 @@ export default function App() {
   const phaseRef                      = useRef<Phase>('scene')
   useEffect(() => { phaseRef.current = phase }, [phase])
 
+  // ── Page-ready gate — blocks navigation until intro animation finishes ────
+  const [isReady, setIsReady] = useState(false)
+
   // ── Wheel handler — disabled during transitions ───────────────────────────
   useEffect(() => {
     const onWheel = (e: WheelEvent) => {
@@ -90,6 +93,7 @@ export default function App() {
   useEffect(() => {
     const t = setTimeout(() => {
       animate(scrollProg, 1, { duration: 2.8, ease: [0.25, 0.46, 0.45, 0.94] })
+        .then(() => setIsReady(true))
     }, 900)
     return () => clearTimeout(t)
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -97,7 +101,7 @@ export default function App() {
 
   // ── Dashboard: double-click globe → zoom in → dashboard ─────────────────
   const handleDashboard = async () => {
-    if (phaseRef.current !== 'scene') return
+    if (!isReady || phaseRef.current !== 'scene') return
     setDestination('dashboard')
     setPhase('transitioning')
 
@@ -126,7 +130,7 @@ export default function App() {
 
   // ── Navigate: zoom in + bloom fade → page ────────────────────────────────
   const handleNavigate = async (dest: string) => {
-    if (phaseRef.current !== 'scene') return
+    if (!isReady || phaseRef.current !== 'scene') return
     setDestination(dest)
     setPhase('transitioning')
 
@@ -206,7 +210,8 @@ export default function App() {
           style={{
             width:   '700px',
             height:  '700px',
-            cursor:  inScene ? 'grab' : 'default',
+            cursor:  isReady && inScene ? 'grab' : 'default',
+            pointerEvents: isReady ? 'auto' : 'none',
             x:       earthX,
             scale:   zoomVal,
             opacity: earthOpacity,
