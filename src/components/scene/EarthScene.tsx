@@ -12,7 +12,7 @@ interface EarthProps {
 }
 
 function Earth({ rotRef, targetRotation, controlsEnabled, onDoubleClick }: EarthProps) {
-  const { scene }    = useGLTF('/src/assets/earth.glb')
+  const { scene }    = useGLTF('/earth.glb')
   const ref          = useRef<Group>(null)
   const { gl }       = useThree()
   const isDragging   = useRef(false)

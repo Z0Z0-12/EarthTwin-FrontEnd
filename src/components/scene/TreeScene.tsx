@@ -3,7 +3,7 @@ import { Canvas } from '@react-three/fiber'
 import { useGLTF, OrbitControls, Center, Bounds } from '@react-three/drei'
 
 function Tree() {
-  const { scene } = useGLTF('/src/assets/tree.glb')
+  const { scene } = useGLTF('/tree.glb')
   return (
     <Bounds fit observe margin={0.85}>
       <Center>

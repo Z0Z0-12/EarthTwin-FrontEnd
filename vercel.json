@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/((?!assets|cesium|earth\\.glb|tree\\.glb|favicon\\.svg|icons\\.svg).*)", "destination": "/index.html" }
+  ]
+}
