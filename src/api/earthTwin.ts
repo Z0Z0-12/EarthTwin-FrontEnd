@@ -1,4 +1,6 @@
-const BASE = 'https://earth-twin-simulatin.onrender.com/api/v1'
+import { getApiBaseUrl } from '@/lib/env'
+
+const BASE = getApiBaseUrl()
 
 // ── Enums ────────────────────────────────────────────────────────────────────
 
@@ -144,6 +146,7 @@ export interface ProposalAssessmentResponse {
   mitigated_plan:               PlanScorecard
   recommended_option:           string
   comparison_summary:           string
+  analysis_document?:           string
   simulation_inputs:            PlannerSimulationInputs
 }
 
@@ -241,6 +244,16 @@ export interface MyProject {
     missing_fields:   string[]
     overrides_used:   boolean
   }
+}
+
+export interface ProjectReportGenerationResponse {
+  project_id:       string
+  status?:          string
+  report_text?:     string
+  key_findings?:    string[]
+  recommendations?: string[]
+  pdf_url?:         string
+  [key: string]:    unknown
 }
 
 export interface SaveProjectRequest {
@@ -397,5 +410,9 @@ export const getMyProjects   = (token: string) =>
   getAuthed<{ projects: MyProject[] }>('/my-projects', token).then(r => r.projects ?? (r as unknown as MyProject[]))
 export const saveMyProject   = (req: SaveProjectRequest, token: string) =>
   postAuthed<MyProject>('/my-projects', req, token)
+export const getMyProjectById = (projectId: string, token: string) =>
+  getAuthed<MyProject>(`/my-projects/${projectId}`, token)
 export const patchProjectReport = (projectId: string, data: Record<string, unknown>, token: string) =>
   patchAuthed<MyProject>(`/my-projects/${projectId}/report`, data, token)
+export const generateProjectReport = (projectId: string, token: string) =>
+  postAuthed<ProjectReportGenerationResponse>(`/my-projects/${projectId}/report/generate`, {}, token)

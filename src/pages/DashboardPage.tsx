@@ -5,13 +5,15 @@ import 'cesium/Build/Cesium/Widgets/widgets.css'
 import {
   getWorld, getZone, applyAction, resetWorld,
   explainZone, suggestImprovements, generateSimulationReport,
-  getAuthMe, getMyProjects, saveMyProject,
+  generateProjectReport, getAuthMe, getMyProjects, saveMyProject,
   type WorldState, type ZoneDetailResponse,
   type ApplyActionResponse, type RiskLevel,
   type GeometryPoint, type GeometryResolveResponse,
   type AIExplainResponse, type SuggestImprovementsResponse,
   type SimulationReportResponse, type MyProject, type AuthUser,
 } from '@/api/earthTwin'
+import { useAuth } from '@/auth/AuthProvider'
+import { isSupabaseConfigured } from '@/lib/supabase'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -406,6 +408,7 @@ function RiskBadge({ level }: { level: string }) {
 // ── Main component ────────────────────────────────────────────────────────────
 
 export default function DashboardPage({ onBack }: { onBack: () => void }) {
+  const { accessToken: authToken, isAuthReady, signInWithPassword, signOut, signUpWithPassword, user: sessionUser } = useAuth()
   const containerRef = useRef<HTMLDivElement>(null)
   const viewerRef    = useRef<Cesium.Viewer | null>(null)
   const entityMapRef = useRef<Record<string, Cesium.Entity>>({})
@@ -430,12 +433,14 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [activeTab,    setActiveTab]    = useState<'metrics' | 'build' | 'result' | 'ai'>('metrics')
 
   // ── Auth state ────────────────────────────────────────────────────────────
-  const [authToken,      setAuthToken]      = useState<string | null>(() => localStorage.getItem('et_token'))
   const [authUser,       setAuthUser]       = useState<AuthUser | null>(null)
   const [showSignIn,     setShowSignIn]     = useState(false)
-  const [tokenInput,     setTokenInput]     = useState('')
+  const [authMode,       setAuthMode]       = useState<'sign_in' | 'sign_up'>('sign_in')
+  const [authEmail,      setAuthEmail]      = useState('')
+  const [authPassword,   setAuthPassword]   = useState('')
   const [authLoading,    setAuthLoading]    = useState(false)
   const [authError,      setAuthError]      = useState<string | null>(null)
+  const [authNotice,     setAuthNotice]     = useState<string | null>(null)
 
   // ── My Projects state ─────────────────────────────────────────────────────
   const [showProjects,   setShowProjects]   = useState(false)
@@ -443,6 +448,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [projectsLoading,setProjectsLoading]= useState(false)
   const [savingProject,  setSavingProject]  = useState(false)
   const [savedSuccess,   setSavedSuccess]   = useState(false)
+  const [projectReportStatus, setProjectReportStatus] = useState<Record<string, string>>({})
 
   // ── AI state ──────────────────────────────────────────────────────────────
   const [aiQuestion,     setAiQuestion]     = useState('')
@@ -471,12 +477,15 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
 
   // ── Validate stored auth token on mount ───────────────────────────────────
   useEffect(() => {
-    if (!authToken) return
+    if (!authToken) {
+      setAuthUser(null)
+      return
+    }
+
     getAuthMe(authToken)
       .then(u => setAuthUser(u))
-      .catch(() => { setAuthToken(null); setAuthUser(null); localStorage.removeItem('et_token') })
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+      .catch(() => setAuthUser(null))
+  }, [authToken])
 
   // ── Load world ─────────────────────────────────────────────────────────────
   const loadWorld = useCallback(async () => {
@@ -1010,7 +1019,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     }
   }, [clearOverlay, clearInfrastructure])
 
-  // ── Apply environmental action ─────────────────────────────────────────────
   // ── Reset world ────────────────────────────────────────────────────────────
   const handleReset = async () => {
     setResetting(true)
@@ -1025,24 +1033,45 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   }
 
   // ── Auth handlers ─────────────────────────────────────────────────────────
-  const handleSignIn = async () => {
-    if (!tokenInput.trim()) return
-    setAuthLoading(true); setAuthError(null)
+  const handleAuthSubmit = async () => {
+    if (!authEmail.trim() || !authPassword.trim()) return
+    if (!isSupabaseConfigured) {
+      setAuthError('Supabase env vars are missing in this frontend build.')
+      return
+    }
+
+    setAuthLoading(true); setAuthError(null); setAuthNotice(null)
     try {
-      const user = await getAuthMe(tokenInput.trim())
-      setAuthUser(user)
-      setAuthToken(tokenInput.trim())
-      localStorage.setItem('et_token', tokenInput.trim())
-      setShowSignIn(false); setTokenInput('')
+      if (authMode === 'sign_in') {
+        await signInWithPassword(authEmail.trim(), authPassword)
+        setShowSignIn(false)
+      } else {
+        const result = await signUpWithPassword(authEmail.trim(), authPassword)
+        if (result.needsEmailConfirmation) {
+          setAuthNotice('Check your email to confirm your account, then sign in here.')
+          setAuthMode('sign_in')
+        } else {
+          setShowSignIn(false)
+        }
+      }
+      setAuthEmail('')
+      setAuthPassword('')
     } catch {
       setAuthError('Invalid token — check your Supabase access token and try again.')
     } finally { setAuthLoading(false) }
   }
 
-  const handleSignOut = () => {
-    setAuthToken(null); setAuthUser(null)
-    localStorage.removeItem('et_token')
-    setMyProjects([]); setShowProjects(false)
+  const handleSignOut = async () => {
+    try {
+      await signOut()
+    } catch {
+      // noop
+    } finally {
+      setAuthUser(null)
+      setMyProjects([])
+      setShowProjects(false)
+      setProjectReportStatus({})
+    }
   }
 
   // ── My Projects handlers ───────────────────────────────────────────────────
@@ -1070,6 +1099,20 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       setTimeout(() => setSavedSuccess(false), 3000)
     } catch { /* silently ignore */ }
     finally { setSavingProject(false) }
+  }
+
+  const handleProjectReportGenerate = async (projectId: string) => {
+    if (!authToken) return
+    setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Generating report…' }))
+    try {
+      const report = await generateProjectReport(projectId, authToken)
+      setProjectReportStatus(prev => ({
+        ...prev,
+        [projectId]: report.pdf_url ? 'PDF report ready' : report.status ?? 'Report generated',
+      }))
+    } catch {
+      setProjectReportStatus(prev => ({ ...prev, [projectId]: 'Report generation failed' }))
+    }
   }
 
   // ── AI handlers ────────────────────────────────────────────────────────────
@@ -1155,18 +1198,18 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
               📁 Projects
             </button>
 
-            {authUser ? (
+            {(authUser || sessionUser) ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <span style={{ color: 'rgba(52,211,153,0.80)', fontSize: '0.60rem', maxWidth: '120px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {authUser.email}
+                  {authUser?.email ?? sessionUser?.email}
                 </span>
                 <button onClick={handleSignOut} style={{ ...btnStyle, fontSize: '0.58rem', padding: '5px 11px', color: 'rgba(248,113,113,0.70)', borderColor: 'rgba(248,113,113,0.22)' }}>
                   Sign Out
                 </button>
               </div>
             ) : (
-              <button onClick={() => setShowSignIn(true)} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', background: 'rgba(52,211,153,0.08)', borderColor: 'rgba(52,211,153,0.28)', color: 'rgba(52,211,153,0.80)' }}>
-                Sign In
+              <button onClick={() => setShowSignIn(true)} style={{ ...btnStyle, fontSize: '0.60rem', padding: '6px 14px', background: 'rgba(52,211,153,0.08)', borderColor: 'rgba(52,211,153,0.28)', color: 'rgba(52,211,153,0.80)', opacity: isAuthReady ? 1 : 0.7 }}>
+                {isAuthReady ? 'Sign In' : 'Auth…'}
               </button>
             )}
 
@@ -1737,17 +1780,17 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 style={{ background: 'rgba(4,22,38,0.96)', border: '1px solid rgba(144,224,239,0.18)', borderRadius: '18px', padding: '32px 28px', width: '340px', boxShadow: '0 24px 80px rgba(0,0,0,0.70)' }}
               >
                 <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '6px' }}>Earth Twin</div>
-                <h2 style={{ color: '#fff', fontSize: '1.25rem', fontWeight: 800, letterSpacing: '-0.02em', margin: '0 0 6px' }}>Sign In</h2>
+                <h2 style={{ color: '#fff', fontSize: '1.25rem', fontWeight: 800, letterSpacing: '-0.02em', margin: '0 0 6px' }}>{authMode === 'sign_in' ? 'Sign In' : 'Create Account'}</h2>
                 <p style={{ color: 'rgba(255,255,255,0.40)', fontSize: '0.62rem', lineHeight: 1.6, margin: '0 0 22px' }}>
-                  Paste your Supabase access token to enable My Projects and saved simulations.
+                  Use Supabase auth to unlock saved projects, reopen prior work, and generate stored PDF reports.
                 </p>
                 <div style={{ marginBottom: '12px' }}>
-                  <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Access Token</div>
+                  <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Email</div>
                   <input
-                    type="password"
-                    value={tokenInput}
-                    onChange={e => setTokenInput(e.target.value)}
-                    onKeyDown={e => { if (e.key === 'Enter') handleSignIn() }}
+                    type="email"
+                    value={authEmail}
+                    onChange={e => setAuthEmail(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') handleAuthSubmit() }}
                     placeholder="eyJ…"
                     style={{
                       width: '100%', padding: '10px 12px', borderRadius: '8px', boxSizing: 'border-box',
@@ -1756,13 +1799,33 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                     }}
                   />
                 </div>
+                <div style={{ marginBottom: '12px' }}>
+                  <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.58rem', letterSpacing: '0.10em', textTransform: 'uppercase', marginBottom: '6px' }}>Password</div>
+                  <input
+                    type="password"
+                    value={authPassword}
+                    onChange={e => setAuthPassword(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') handleAuthSubmit() }}
+                    placeholder="Minimum 6 characters"
+                    style={{
+                      width: '100%', padding: '10px 12px', borderRadius: '8px', boxSizing: 'border-box',
+                      background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(144,224,239,0.18)',
+                      color: 'rgba(255,255,255,0.80)', fontSize: '0.65rem', outline: 'none',
+                    }}
+                  />
+                </div>
+                {!isSupabaseConfigured && <div style={{ color: '#fbbf24', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '10px' }}>Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` to enable frontend login.</div>}
+                <button onClick={() => { setAuthMode(authMode === 'sign_in' ? 'sign_up' : 'sign_in'); setAuthError(null); setAuthNotice(null) }} style={{ marginBottom: '12px', background: 'transparent', border: 'none', padding: 0, color: 'rgba(144,224,239,0.70)', fontSize: '0.60rem', cursor: 'pointer' }}>
+                  {authMode === 'sign_in' ? 'Need an account? Create one' : 'Already have an account? Sign in'}
+                </button>
+                {authNotice && <div style={{ color: '#34d399', fontSize: '0.60rem', marginBottom: '10px' }}>{authNotice}</div>}
                 {authError && <div style={{ color: '#f87171', fontSize: '0.60rem', marginBottom: '10px' }}>{authError}</div>}
                 <div style={{ display: 'flex', gap: '8px' }}>
-                  <button onClick={() => { setShowSignIn(false); setAuthError(null); setTokenInput('') }} style={{ flex: 1, padding: '10px', borderRadius: '8px', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.10)', color: 'rgba(255,255,255,0.50)', fontSize: '0.62rem', cursor: 'pointer' }}>
+                  <button onClick={() => { setShowSignIn(false); setAuthError(null); setAuthNotice(null); setAuthEmail(''); setAuthPassword('') }} style={{ flex: 1, padding: '10px', borderRadius: '8px', background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.10)', color: 'rgba(255,255,255,0.50)', fontSize: '0.62rem', cursor: 'pointer' }}>
                     Cancel
                   </button>
-                  <button onClick={handleSignIn} disabled={authLoading || !tokenInput.trim()} style={{ flex: 2, padding: '10px', borderRadius: '8px', background: 'linear-gradient(135deg, rgba(52,211,153,0.22) 0%, rgba(52,211,153,0.10) 100%)', border: '1px solid rgba(52,211,153,0.38)', color: '#34d399', fontSize: '0.62rem', fontWeight: 700, cursor: authLoading ? 'default' : 'pointer', opacity: authLoading ? 0.6 : 1 }}>
-                    {authLoading ? 'Verifying…' : 'Sign In'}
+                  <button onClick={handleAuthSubmit} disabled={authLoading || !authEmail.trim() || !authPassword.trim() || !isSupabaseConfigured} style={{ flex: 2, padding: '10px', borderRadius: '8px', background: 'linear-gradient(135deg, rgba(52,211,153,0.22) 0%, rgba(52,211,153,0.10) 100%)', border: '1px solid rgba(52,211,153,0.38)', color: '#34d399', fontSize: '0.62rem', fontWeight: 700, cursor: authLoading ? 'default' : 'pointer', opacity: authLoading ? 0.6 : 1 }}>
+                    {authLoading ? 'Working…' : authMode === 'sign_in' ? 'Sign In' : 'Create Account'}
                   </button>
                 </div>
               </motion.div>
@@ -1815,6 +1878,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                         <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.58rem', marginBottom: '3px', textTransform: 'capitalize' }}>{p.infrastructure_type.replace(/_/g, ' ')}</div>
                         {p.sustainability_score != null && <div style={{ color: 'rgba(52,211,153,0.65)', fontSize: '0.58rem' }}>Score: {p.sustainability_score.toFixed(1)}</div>}
                         <div style={{ color: 'rgba(255,255,255,0.25)', fontSize: '0.55rem', marginTop: '5px' }}>{new Date(p.created_at).toLocaleDateString()}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '8px' }}>
+                          <button onClick={() => handleProjectReportGenerate(p.project_id)} style={{ padding: '7px 10px', borderRadius: '8px', background: 'rgba(251,191,36,0.08)', border: '1px solid rgba(251,191,36,0.22)', color: 'rgba(251,191,36,0.82)', fontSize: '0.56rem', fontWeight: 700, cursor: 'pointer' }}>
+                            Generate Report
+                          </button>
+                          {projectReportStatus[p.project_id] && <div style={{ color: 'rgba(255,255,255,0.38)', fontSize: '0.55rem', textAlign: 'right' }}>{projectReportStatus[p.project_id]}</div>}
+                        </div>
                       </div>
                     ))}
                   </div>
