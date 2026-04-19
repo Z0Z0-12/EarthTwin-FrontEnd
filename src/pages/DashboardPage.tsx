@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/widgets.css'
 import {
-  getWorld, getZone, resetWorld,
+  getWorld, getZone, resetWorld, applyAction,
   explainZone, suggestImprovements, generateSimulationReport,
   generateProjectReport, getAuthMe, getMyProjects, saveMyProject,
   textPlanDraft, textPlanRun,
@@ -16,6 +16,7 @@ import {
 } from '@/api/earthTwin'
 import { useAuth } from '@/auth/AuthProvider'
 import { isSupabaseConfigured } from '@/lib/supabase'
+import LocationSearch, { type LocationResult } from '@/components/ui/LocationSearch'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -407,6 +408,55 @@ function RiskBadge({ level }: { level: string }) {
 }
 
 
+// ── Find the world zone whose centroid is closest to a lat/lon ───────────────
+function findNearestZoneId(lat: number, lon: number, zoneIds: string[]): string | null {
+  let bestId:   string | null = null
+  let bestDist  = Infinity
+  for (const id of zoneIds) {
+    const geo = ZONE_GEO[id]
+    if (!geo) continue
+    const dLat = lat - geo[1]
+    const dLon = lon - geo[0]
+    const dist = dLat * dLat + dLon * dLon
+    if (dist < bestDist) { bestDist = dist; bestId = id }
+  }
+  return bestId
+}
+
+// ── Search altitude: zoom distance keyed on Nominatim type/class ─────────────
+function resolveSearchAltitude(type: string, cls: string): number {
+  // Tiny landmarks — statues, museums, parks, cafes, etc.
+  if (cls === 'tourism' || cls === 'historic')         return 1_500
+  if (cls === 'amenity')                               return 1_200
+  if (cls === 'leisure' || type === 'park')            return 3_500
+
+  // Neighbourhoods & suburbs
+  if (type === 'suburb' || type === 'neighbourhood' || type === 'quarter') return 15_000
+
+  // Towns & villages
+  if (type === 'village' || type === 'hamlet')         return 25_000
+  if (type === 'town')                                 return 55_000
+
+  // Cities
+  if (type === 'city')                                 return 120_000
+
+  // States, provinces, regions
+  if (type === 'state' || type === 'region' || type === 'county') return 800_000
+
+  // Countries
+  if (type === 'country')                              return 4_000_000
+  if (cls === 'boundary' && type === 'administrative') return 2_500_000
+
+  // Large natural features
+  if (type === 'sea' || type === 'ocean' || type === 'bay') return 2_000_000
+  if (type === 'river' || cls === 'waterway')          return 400_000
+  if (type === 'peak' || type === 'volcano')           return 30_000
+  if (cls === 'natural')                               return 250_000
+
+  // Default — continent-scale
+  return 1_200_000
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 
 export default function DashboardPage({ onBack }: { onBack: () => void }) {
@@ -416,6 +466,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const entityMapRef = useRef<Record<string, Cesium.Entity>>({})
   const overlayRef   = useRef<Cesium.Entity[]>([])
   const infraRef     = useRef<Cesium.Entity[]>([])
+
+  // ── Searched location (from top-bar LocationSearch) ──────────────────────
+  const [searchedLocation, setSearchedLocation] = useState<{ label: string; lat: number; lon: number } | null>(null)
+  const searchedLocationRef = useRef<{ lat: number; lon: number } | null>(null)
 
   // ── Draw-on-map refs (stable across renders, no stale closure in Cesium callbacks) ──
   const drawModeRef       = useRef(false)
@@ -676,7 +730,12 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
       if (!Cesium.defined(picked) || !picked.id) return
       const entity = picked.id as Cesium.Entity
       const zoneId = Object.entries(entityMapRef.current).find(([, e]) => e === entity)?.[0]
-      if (zoneId) handleZoneSelect(zoneId)
+      if (zoneId) {
+        // Manual globe click — clear searched location so builds use zone centroid
+        setSearchedLocation(null)
+        searchedLocationRef.current = null
+        handleZoneSelect(zoneId)
+      }
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK)
 
     return () => handler.destroy()
@@ -777,9 +836,14 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     drawModeRef.current = true; setDrawPhase('placing'); setResolveResult(null)
     const viewer = viewerRef.current
     if (viewer) {
-      const geo = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+      const sl = searchedLocationRef.current
+      const geo: [number, number] = sl
+        ? [sl.lon, sl.lat]
+        : selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+      // City-level altitude when at a searched location; continent altitude otherwise
+      const alt = sl ? 50_000 : 400_000
       viewer.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], 400_000),
+        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], alt),
         orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 }, duration: 2.0,
       })
     }
@@ -803,7 +867,10 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     const minPts   = inferredTool === 'line' ? 2 : 3
 
     // Use drawn points if available; otherwise auto-generate from slider values
-    const zoneCenter = selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
+    const sl = searchedLocationRef.current
+    const zoneCenter: [number, number] = sl
+      ? [sl.lon, sl.lat]
+      : selectedZone ? (ZONE_GEO[selectedZone.zone.zone_id] ?? ILLINOIS_CENTER) : ILLINOIS_CENTER
     const pts = drawnPts.length >= minPts
       ? drawnPts
       : autoGeneratePoints(buildParams, zoneCenter, inferredTool)
@@ -1007,20 +1074,22 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   }, [activeBuildType, buildParams, buildDuration, selectedZone, cancelDraw, clearInfrastructure, addZoneOverlay])
 
   // ── Zone selection ─────────────────────────────────────────────────────────
-  const handleZoneSelect = useCallback(async (zoneId: string) => {
+  const handleZoneSelect = useCallback(async (zoneId: string, opts?: { noFly?: boolean }) => {
     setSelectedZone(null); setApplyResult(null); setActiveTab('metrics')
     clearOverlay(); clearInfrastructure(); setBuildResult(null)
     setAiExplanation(null); setAiSuggestions(null); setAiReport(null); setAiQuestion('')
 
-    const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
-    const geo = ZONE_GEO[zoneId]
-    if (geo && viewerRef.current) {
-      const altitude = CONTINENT_IDS.has(zoneId) ? 13_000_000 : 7_500_000
-      viewerRef.current.camera.flyTo({
-        destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], altitude),
-        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
-        duration: 2.2,
-      })
+    if (!opts?.noFly) {
+      const CONTINENT_IDS = new Set(['continent_africa','continent_antarctica','continent_asia','continent_europe','continent_north_america','continent_oceania','continent_south_america'])
+      const geo = ZONE_GEO[zoneId]
+      if (geo && viewerRef.current) {
+        const altitude = CONTINENT_IDS.has(zoneId) ? 13_000_000 : 7_500_000
+        viewerRef.current.camera.flyTo({
+          destination: Cesium.Cartesian3.fromDegrees(geo[0], geo[1], altitude),
+          orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+          duration: 2.2,
+        })
+      }
     }
 
     try {
@@ -1101,12 +1170,18 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     setSavingProject(true); setSavedSuccess(false)
     try {
       const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+      const sl = searchedLocationRef.current
       const zoneGeo = selectedZone ? ZONE_GEO[selectedZone.zone.zone_id] : null
+      const saveLoc = sl ? { latitude: sl.lat, longitude: sl.lon }
+        : zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined
+      const saveName = searchedLocation
+        ? `${ct?.name ?? activeBuildType} — ${searchedLocation.label}`
+        : `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`
       await saveMyProject({
-        name: `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`,
+        name: saveName,
         infrastructure_type: activeBuildType,
         zone_id: selectedZone?.zone.zone_id,
-        location: zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined,
+        location: saveLoc,
         mitigation_commitment: 'medium',
         simulation_result: buildResult as unknown as Record<string, unknown>,
         text_planning: planDraft ? {
@@ -1152,26 +1227,95 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     finally { setAiLoading(false) }
   }
 
+  // ── Location search ────────────────────────────────────────────────────────
+  const handleLocationSelect = useCallback((result: LocationResult) => {
+    const viewer = viewerRef.current
+    if (!viewer) return
+
+    // Store so build/draw functions place infrastructure here, not at zone centroid
+    const loc = { lat: result.latitude, lon: result.longitude, label: result.label }
+    setSearchedLocation(loc)
+    searchedLocationRef.current = { lat: result.latitude, lon: result.longitude }
+
+    const altitude = resolveSearchAltitude(result.type, result.cls)
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(result.longitude, result.latitude, altitude),
+      orientation: { heading: 0, pitch: Cesium.Math.toRadians(-90), roll: 0 },
+      duration: 2.4,
+      easingFunction: Cesium.EasingFunction.QUINTIC_IN_OUT,
+    })
+
+    // Auto-open the nearest zone panel so the user can build at this location
+    setWorld(prev => {
+      if (!prev) return prev
+      const ids = prev.zones.map(z => z.zone_id)
+      const nearest = findNearestZoneId(result.latitude, result.longitude, ids)
+      if (nearest) handleZoneSelect(nearest, { noFly: true })
+      return prev
+    })
+  }, [handleZoneSelect])
+
+  // Builds the shared metrics payload needed by both suggest-improvements and simulation/report
+  const buildAiPayload = async (goal: string) => {
+    if (!zone || !selectedZone) throw new Error('No zone selected')
+    const zoneState = selectedZone.zone
+    const defaultAction = { action_type: 'reforestation', intensity: 0.7, duration_years: 10 }
+    const simResult = await applyAction(zone.zone_id, defaultAction.action_type, defaultAction.intensity, defaultAction.duration_years)
+    const initialMetrics: Record<string, number> = {
+      tree_cover:          zoneState.tree_cover,
+      biodiversity_score:  zoneState.biodiversity_score,
+      pollution_level:     zoneState.pollution_level,
+      temperature:         zoneState.temperature,
+      ecosystem_health:    zoneState.ecosystem_health,
+      sustainability_score:zoneState.sustainability_score,
+    }
+    const finalMetrics: Record<string, number> = {
+      tree_cover:          simResult.after.tree_cover,
+      biodiversity_score:  simResult.after.biodiversity_score,
+      pollution_level:     simResult.after.pollution_level,
+      temperature:         simResult.after.temperature,
+      ecosystem_health:    simResult.after.ecosystem_health,
+      sustainability_score:simResult.after.sustainability_score,
+    }
+    return {
+      zone_id:             zone.zone_id,
+      goal,
+      zone_name:           zoneState.name,
+      actions:             [defaultAction],
+      initial_metrics:     initialMetrics,
+      final_metrics:       finalMetrics,
+      projection_years:    10,
+      sustainability_score:simResult.after.sustainability_score,
+      overall_outlook:     simResult.summary_text ?? 'Positive outlook with sustained effort',
+    }
+  }
+
   const handleSuggestImprovements = async () => {
-    if (!zone) return
+    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiSuggestions(null)
-    try { setAiSuggestions(await suggestImprovements(zone.zone_id)) }
-    catch { setAiError('Suggestions unavailable — try again.') }
+    try {
+      const goal = aiQuestion.trim() || 'Suggest improvements to boost sustainability'
+      const payload = await buildAiPayload(goal)
+      setAiSuggestions(await suggestImprovements(payload))
+    } catch { setAiError('Suggestions unavailable — try again.') }
     finally { setAiLoading(false) }
   }
 
   const handleGenerateReport = async () => {
-    if (!zone) return
+    if (!zone || !selectedZone) return
     setAiLoading(true); setAiError(null); setAiReport(null)
     try {
+      const goal = goalPrompt.trim() || 'Improve overall environmental sustainability'
+      const payload = await buildAiPayload(goal)
       setAiReport(await generateSimulationReport({
-        zone_id: zone.zone_id,
-        simulation_result: buildResult as unknown as Record<string, unknown> | undefined
-          ?? applyResult as unknown as Record<string, unknown> | undefined,
-        action_applied: goalPrompt.trim() || applyResult?.requested_action_type,
+        ...payload,
+        actions: payload.actions.map(a => `${a.action_type} (intensity ${a.intensity}, ${a.duration_years}yr)`),
       }))
-    } catch { setAiError('Report generation failed — try again.') }
-    finally { setAiLoading(false) }
+    } catch (e) {
+      setAiError(e instanceof Error ? e.message : 'Report generation failed — try again.')
+    } finally {
+      setAiLoading(false)
+    }
   }
 
   // ── AI Plan Builder handlers (Flow 1 — RAG + Gemini) ──────────────────────
@@ -1243,6 +1387,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
           </div>
 
           <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+            <LocationSearch onSelect={handleLocationSelect} />
+
             {world && (
               <span style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem', letterSpacing: '0.10em', textTransform: 'uppercase' }}>
                 {world.zones.length} zones · {world.current_year}
@@ -1297,31 +1443,6 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
             <GlassPanel className="et-scroll" style={{ padding: '12px', maxHeight: 'calc(100vh - 260px)', overflowY: 'auto' }}>
               <div style={{ color: 'rgba(144,224,239,0.55)', fontSize: '0.58rem', letterSpacing: '0.18em', textTransform: 'uppercase', marginBottom: '8px' }}>Zones</div>
 
-              {/* Search bar — API integration pending */}
-              <div style={{ position: 'relative', marginBottom: '10px' }}>
-                <svg width="12" height="12" viewBox="0 0 12 12" fill="none"
-                  style={{ position: 'absolute', left: '9px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', opacity: 0.4 }}>
-                  <circle cx="5" cy="5" r="3.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3"/>
-                  <path d="M8 8 L10.5 10.5" stroke="rgba(144,224,239,1)" strokeWidth="1.3" strokeLinecap="round"/>
-                </svg>
-                <input
-                  type="text"
-                  placeholder="Search city, country, lat/lng…"
-                  disabled
-                  style={{
-                    width: '100%', padding: '6px 10px 6px 26px',
-                    background: 'rgba(144,224,239,0.04)',
-                    border: '1px solid rgba(144,224,239,0.14)',
-                    borderRadius: '7px', outline: 'none',
-                    color: 'rgba(255,255,255,0.55)',
-                    fontSize: '0.58rem', fontFamily: 'inherit',
-                    boxSizing: 'border-box',
-                    cursor: 'not-allowed',
-                    opacity: 0.7,
-                  }}
-                />
-              </div>
-
               {world.zones.map(z => (
                 <button
                   key={z.zone_id}
@@ -1360,9 +1481,26 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                 <div style={{ padding: '18px 18px 0', flexShrink: 0 }}>
                   {/* Zone header */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
-                    <div>
-                      <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '3px' }}>{zone.name}</div>
-                      <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem' }}>{zone.type}</div>
+                    <div style={{ flex: 1, minWidth: 0, marginRight: '8px' }}>
+                      {searchedLocation ? (
+                        <>
+                          <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '2px',
+                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            📍 {searchedLocation.label}
+                          </div>
+                          <div style={{ color: 'rgba(144,224,239,0.45)', fontSize: '0.57rem', marginBottom: '1px' }}>
+                            Regional data · {zone.name}
+                          </div>
+                          <div style={{ color: 'rgba(255,255,255,0.28)', fontSize: '0.55rem', fontStyle: 'italic' }}>
+                            Exact location metrics coming soon
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ color: '#fff', fontSize: '0.82rem', fontWeight: 700, marginBottom: '3px' }}>{zone.name}</div>
+                          <div style={{ color: 'rgba(144,224,239,0.50)', fontSize: '0.60rem' }}>{zone.type}</div>
+                        </>
+                      )}
                     </div>
                     <RiskBadge level={zone.risk_level} />
                   </div>
@@ -1755,14 +1893,7 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                         {aiSuggestions && (
                           <motion.div initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}
                             style={{ marginTop: '10px', padding: '10px 12px', background: 'rgba(167,139,250,0.05)', border: '1px solid rgba(167,139,250,0.14)', borderRadius: '8px' }}>
-                            {aiSuggestions.priority_actions.length > 0 && (
-                              <div style={{ marginBottom: '8px' }}>
-                                <div style={{ color: 'rgba(167,139,250,0.60)', fontSize: '0.54rem', textTransform: 'uppercase', marginBottom: '5px' }}>Priority Actions</div>
-                                {aiSuggestions.priority_actions.map((a, i) => <div key={i} style={{ color: 'rgba(167,139,250,0.85)', fontSize: '0.60rem', marginBottom: '3px' }}>▸ {a}</div>)}
-                              </div>
-                            )}
-                            {aiSuggestions.suggestions.map((s, i) => <div key={i} style={{ color: 'rgba(255,255,255,0.55)', fontSize: '0.60rem', lineHeight: 1.6, marginBottom: '3px', paddingLeft: '8px', borderLeft: '2px solid rgba(167,139,250,0.25)' }}>{s}</div>)}
-                            {aiSuggestions.reasoning && <p style={{ color: 'rgba(255,255,255,0.35)', fontSize: '0.58rem', lineHeight: 1.55, marginTop: '8px', fontStyle: 'italic' }}>{aiSuggestions.reasoning}</p>}
+                            <p style={{ color: 'rgba(255,255,255,0.72)', fontSize: '0.62rem', lineHeight: 1.65, margin: 0, whiteSpace: 'pre-wrap' }}>{aiSuggestions.analysis}</p>
                           </motion.div>
                         )}
                       </div>
