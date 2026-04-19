@@ -15,8 +15,9 @@ import {
   type TextDraftResponse, type TextRunResponse, type MitigationCommitment,
 } from '@/api/earthTwin'
 import { useAuth } from '@/auth/AuthProvider'
-import { isSupabaseConfigured } from '@/lib/supabase'
+import { isSupabaseConfigured, supabase } from '@/lib/supabase'
 import LocationSearch, { type LocationResult } from '@/components/ui/LocationSearch'
+import { generateReportPDF, type ReportData } from '@/lib/generateReport'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -504,6 +505,8 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
   const [projectsLoading,setProjectsLoading]= useState(false)
   const [savingProject,  setSavingProject]  = useState(false)
   const [savedSuccess,   setSavedSuccess]   = useState(false)
+  const [pdfSaving,      setPdfSaving]      = useState(false)
+  const [pdfSaved,       setPdfSaved]       = useState(false)
   const [projectReportStatus, setProjectReportStatus] = useState<Record<string, string>>({})
 
   // ── AI state ──────────────────────────────────────────────────────────────
@@ -1164,6 +1167,124 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
     try { setMyProjects(await getMyProjects(authToken)) }
     catch { /* silently ignore */ }
     finally { setProjectsLoading(false) }
+  }
+
+  // ── PDF helpers ────────────────────────────────────────────────────────────
+  const buildReportData = (): ReportData => {
+    const zone = selectedZone?.zone
+    const metrics = selectedZone?.metrics as Record<string, number> | undefined
+    const sub = planResult?.assessment?.submitted_plan
+    const mit = planResult?.assessment?.mitigated_plan
+    return {
+      generatedAt:   new Date().toLocaleString('en-US', { dateStyle: 'long', timeStyle: 'short' }),
+      location:      searchedLocation ? { label: searchedLocation.label, lat: searchedLocation.lat, lon: searchedLocation.lon } : null,
+      zoneName:      zone?.name ?? null,
+      zoneRisk:      zone?.risk_level ?? null,
+      zoneSustainability: zone?.sustainability_score ?? null,
+      zoneMetrics:   metrics ?? null,
+
+      infraType:     planDraft?.infrastructure_type ?? (buildResult ? activeBuildType : null),
+      plannerSummary:planDraft?.planner_summary ?? null,
+      assumptions:   planDraft?.assumptions ?? [],
+
+      deltaTemperature:    buildResult?.delta_temperature ?? null,
+      deltaCo2:            buildResult?.delta_co2 ?? null,
+      deltaBiodiversity:   buildResult?.delta_biodiversity ?? null,
+      deltaSustainability: buildResult?.delta_sustainability ?? null,
+      landClearedSqkm:     buildResult?.land_cleared_sqkm ?? null,
+      newRiskLevel:        buildResult?.new_risk_level ?? null,
+      narrative:           buildResult?.narrative ?? null,
+
+      applyDeltaSustainability: applyResult ? (applyResult.after.sustainability_score - applyResult.before.sustainability_score) : null,
+      applyDeltaEcosystem:      applyResult?.delta.ecosystem_health ?? null,
+      applyDeltaBiodiversity:   applyResult?.delta.biodiversity_score ?? null,
+      applyDeltaTreeCover:      applyResult?.delta.tree_cover ?? null,
+      applyDeltaPollution:      applyResult?.delta.pollution_level ?? null,
+      applyDeltaTemperature:    applyResult?.delta.temperature ?? null,
+      applyRiskLevel:           applyResult?.risk_level ?? null,
+      derivedEffects:           applyResult?.derived_effects ?? [],
+      applySummary:             applyResult?.summary_text ?? null,
+
+      aiScoreWithout:    sub?.sustainability_score ?? null,
+      aiScoreWith:       mit?.sustainability_score ?? null,
+      aiRiskWithout:     sub?.risk_level ?? null,
+      aiRiskWith:        mit?.risk_level ?? null,
+      aiRecommendation:  planResult?.assessment?.recommended_option ?? null,
+      aiComparison:      planResult?.assessment?.comparison_summary ?? null,
+      aiMitigations:     mit?.required_mitigations ?? [],
+      aiPlanSummary:     planDraft?.planner_summary ?? null,
+      aiConfidence:      planDraft?.confidence != null ? Math.round(planDraft.confidence * 100) : null,
+    }
+  }
+
+  const handleViewPDF = () => {
+    const doc = generateReportPDF(buildReportData())
+    window.open(doc.output('bloburl'), '_blank')
+  }
+
+  const handleDownloadPDF = () => {
+    const doc = generateReportPDF(buildReportData())
+    const loc = searchedLocation?.label ?? selectedZone?.zone.name ?? 'report'
+    doc.save(`earth-twin-${loc.replace(/\s+/g, '-').toLowerCase()}.pdf`)
+  }
+
+  const handleSavePDFToProject = async () => {
+    if (!authToken) { setShowSignIn(true); return }
+    setPdfSaving(true); setPdfSaved(false)
+    try {
+      const doc = generateReportPDF(buildReportData())
+      const pdfBlob = doc.output('blob')
+      let pdfUrl: string | undefined
+
+      // Upload to Supabase Storage if configured
+      if (supabase && isSupabaseConfigured) {
+        const fileName = `pdf-reports/${Date.now()}-earth-twin.pdf`
+        const { data, error } = await supabase.storage
+          .from('project-pdfs')
+          .upload(fileName, pdfBlob, { contentType: 'application/pdf', upsert: false })
+        if (!error && data) {
+          const { data: urlData } = supabase.storage.from('project-pdfs').getPublicUrl(data.path)
+          pdfUrl = urlData?.publicUrl
+        }
+      }
+
+      // Save project with optional pdf_url
+      const ct = CONSTRUCTION_TYPES.find(c => c.id === activeBuildType)
+      const sl = searchedLocationRef.current
+      const zoneGeo = selectedZone ? ZONE_GEO[selectedZone.zone.zone_id] : null
+      const saveLoc = sl ? { latitude: sl.lat, longitude: sl.lon }
+        : zoneGeo ? { latitude: zoneGeo[1], longitude: zoneGeo[0] } : undefined
+      const saveName = searchedLocation
+        ? `${ct?.name ?? activeBuildType} — ${searchedLocation.label}`
+        : `${ct?.name ?? activeBuildType} — ${selectedZone?.zone.name ?? 'Zone'}`
+      await saveMyProject({
+        name: saveName,
+        infrastructure_type: activeBuildType,
+        zone_id: selectedZone?.zone.zone_id,
+        location: saveLoc,
+        mitigation_commitment: 'medium',
+        simulation_result: {
+          ...(buildResult as unknown as Record<string, unknown>),
+          ...(pdfUrl ? { pdf_url: pdfUrl } : {}),
+        },
+        text_planning: planDraft ? {
+          original_prompt:  planPrompt,
+          planner_summary:  planDraft.planner_summary,
+          inferred_type:    planDraft.infrastructure_type ?? '',
+          assumptions:      planDraft.assumptions,
+          missing_fields:   planDraft.missing_fields,
+          overrides_used:   Object.keys(planMissingValues).length > 0,
+        } : undefined,
+      }, authToken)
+
+      // If no cloud storage, offer the file as a download anyway
+      if (!pdfUrl) doc.save(`earth-twin-${saveName.replace(/\s+/g, '-').toLowerCase()}.pdf`)
+
+      setPdfSaved(true)
+      setTimeout(() => setPdfSaved(false), 3000)
+      getMyProjects(authToken).then(setMyProjects).catch(() => {})
+    } catch { /* silently ignore */ }
+    finally { setPdfSaving(false) }
   }
 
   const handleSaveProject = async () => {
@@ -1955,19 +2076,31 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                           </div>
                           <p style={{ color: 'rgba(255,255,255,0.48)', fontSize: '0.62rem', lineHeight: 1.65, fontStyle: 'italic', marginTop: '8px' }}>"{buildResult.narrative}"</p>
                           <div style={{ height: '1px', background: 'rgba(255,255,255,0.06)', margin: '12px 0' }} />
+
+                          {/* PDF actions */}
+                          <div style={{ display: 'flex', gap: '6px', marginBottom: '7px' }}>
+                            <button onClick={handleViewPDF}
+                              style={{ flex: 1, padding: '7px 4px', borderRadius: '7px', cursor: 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.88)', fontSize: '0.58rem', fontWeight: 600, transition: 'all 0.18s' }}>
+                              👁 View PDF
+                            </button>
+                            <button onClick={handleDownloadPDF}
+                              style={{ flex: 1, padding: '7px 4px', borderRadius: '7px', cursor: 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.88)', fontSize: '0.58rem', fontWeight: 600, transition: 'all 0.18s' }}>
+                              ↓ Download
+                            </button>
+                          </div>
                           <button
-                            onClick={authToken ? handleSaveProject : () => setShowSignIn(true)}
-                            disabled={savingProject}
+                            onClick={handleSavePDFToProject}
+                            disabled={pdfSaving}
                             style={{
                               width: '100%', padding: '8px',
-                              background: savedSuccess ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)',
-                              border: `1px solid ${savedSuccess ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`,
-                              borderRadius: '8px', cursor: savingProject ? 'default' : 'pointer',
-                              color: savedSuccess ? '#34d399' : 'rgba(52,211,153,0.70)',
+                              background: pdfSaved ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)',
+                              border: `1px solid ${pdfSaved ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`,
+                              borderRadius: '8px', cursor: pdfSaving ? 'default' : 'pointer',
+                              color: pdfSaved ? '#34d399' : 'rgba(52,211,153,0.70)',
                               fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em', transition: 'all 0.20s',
                             }}
                           >
-                            {savedSuccess ? '✓ Saved' : savingProject ? 'Saving…' : authToken ? '🔒 Save to My Projects' : '🔒 Sign In to Save'}
+                            {pdfSaved ? '✓ Saved to Projects' : pdfSaving ? 'Saving…' : authToken ? '🔒 Save PDF to Project' : '🔒 Sign In to Save'}
                           </button>
                         </motion.div>
                       ) : (
@@ -1995,6 +2128,21 @@ export default function DashboardPage({ onBack }: { onBack: () => void }) {
                               "{applyResult!.summary_text}"
                             </p>
                           )}
+                          <div style={{ height: '1px', background: 'rgba(255,255,255,0.06)', margin: '12px 0' }} />
+                          <div style={{ display: 'flex', gap: '6px', marginBottom: '7px' }}>
+                            <button onClick={handleViewPDF}
+                              style={{ flex: 1, padding: '7px 4px', borderRadius: '7px', cursor: 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.88)', fontSize: '0.58rem', fontWeight: 600 }}>
+                              👁 View PDF
+                            </button>
+                            <button onClick={handleDownloadPDF}
+                              style={{ flex: 1, padding: '7px 4px', borderRadius: '7px', cursor: 'pointer', background: 'rgba(144,224,239,0.08)', border: '1px solid rgba(144,224,239,0.22)', color: 'rgba(144,224,239,0.88)', fontSize: '0.58rem', fontWeight: 600 }}>
+                              ↓ Download
+                            </button>
+                          </div>
+                          <button onClick={handleSavePDFToProject} disabled={pdfSaving}
+                            style={{ width: '100%', padding: '8px', background: pdfSaved ? 'rgba(52,211,153,0.12)' : 'rgba(52,211,153,0.07)', border: `1px solid ${pdfSaved ? 'rgba(52,211,153,0.45)' : 'rgba(52,211,153,0.22)'}`, borderRadius: '8px', cursor: pdfSaving ? 'default' : 'pointer', color: pdfSaved ? '#34d399' : 'rgba(52,211,153,0.70)', fontSize: '0.60rem', fontWeight: 600, letterSpacing: '0.06em', transition: 'all 0.20s' }}>
+                            {pdfSaved ? '✓ Saved to Projects' : pdfSaving ? 'Saving…' : authToken ? '🔒 Save PDF to Project' : '🔒 Sign In to Save'}
+                          </button>
                         </>
                       )}
                     </motion.div>
