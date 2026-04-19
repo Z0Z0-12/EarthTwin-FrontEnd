@@ -248,11 +248,8 @@ export default function App() {
           animate={{ y: earthHoverActive ? -12 : 0 }}
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         >
-          {isMobile && isReady && inScene && (
-            <motion.div
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.35, ease: 'easeOut' }}
+          {isMobile && inScene && (
+            <div
               style={{
                 position: 'absolute',
                 left: 0,
@@ -270,7 +267,7 @@ export default function App() {
               }}
             >
               Click Me
-            </motion.div>
+            </div>
           )}
           <motion.div
             style={{ width: '100%', height: '100%' }}
